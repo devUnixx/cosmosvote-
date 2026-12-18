@@ -82,6 +82,57 @@
   word-break: break-word;
 }
 
+.countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+  background: var(--color-surface-alt, var(--color-border));
+  border-radius: var(--radius-sm);
+  padding: 2px 8px;
+  margin-top: var(--space-2);
+  white-space: nowrap;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.countdownUrgent {
+  color: var(--color-warning-text, var(--color-text));
+  background: var(--color-warning-bg, var(--color-border));
+}
+
+.countdownClosed {
+  color: var(--color-text-muted);
+  background: var(--color-border);
+}
+
+.countdownPulse {
+  animation: countdownPulse 1s ease-in-out infinite;
+}
+
+@keyframes countdownPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .countdown,
+  .countdownUrgent,
+  .countdownClosed {
+    transition: none;
+  }
+
+  .countdownPulse {
+    animation: none;
+  }
+}
+
 .addressRow {
   display: inline-flex;
   align-items: center;
@@ -148,6 +199,11 @@
 
   .voteCounts {
     font-size: 0.65rem;
+  }
+
+  .countdown {
+    font-size: 0.7rem;
+    padding: 1px 6px;
   }
 
   .maskedAddress {

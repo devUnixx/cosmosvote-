@@ -26,9 +26,13 @@ export interface NewSubscription {
   contractId?: string;
 }
 
+export type DeliveryStatus = 'pending' | 'delivered' | 'failed';
+
 export interface SubscriptionRecord extends NewSubscription {
   id: number;
   createdAt: number; // Unix timestamp (ms)
+  lastDeliveryStatus: DeliveryStatus | null;
+  lastDeliveredAt: number | null; // Unix timestamp (ms)
 }
 
 /**
@@ -132,14 +136,20 @@ export class SubscriptionStore {
   private _migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS subscriptions (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        email       TEXT    NOT NULL,
-        webhook_url TEXT    NOT NULL,
-        created_at  INTEGER NOT NULL
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        email                TEXT    NOT NULL,
+        webhook_url          TEXT    NOT NULL,
+        created_at           INTEGER NOT NULL,
+        last_delivery_status TEXT,
+        last_delivered_at    INTEGER
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_email
         ON subscriptions (email);
     `);
+
+    // Add delivery-tracking columns to pre-existing databases.
+    this._ensureColumn('last_delivery_status', 'TEXT');
+    this._ensureColumn('last_delivered_at', 'INTEGER');
 
     // Clean up any pre-existing duplicates before enforcing uniqueness.
     this.deduplicate();
@@ -148,6 +158,16 @@ export class SubscriptionStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_email_webhook
         ON subscriptions (email, webhook_url);
     `);
+  }
+
+  /** Add a column to the subscriptions table if it does not already exist. */
+  private _ensureColumn(name: string, type: string): void {
+    const columns = this.db
+      .prepare('PRAGMA table_info(subscriptions)')
+      .all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === name)) {
+      this.db.exec(`ALTER TABLE subscriptions ADD COLUMN ${name} ${type}`);
+    }
   }
 
   /**
@@ -207,31 +227,84 @@ export class SubscriptionStore {
       webhookUrl: sub.webhookUrl,
       contractId: sub.contractId,
       createdAt: now,
+      lastDeliveryStatus: null,
+      lastDeliveredAt: null,
     };
   }
 
   /** Retrieve all subscriptions. */
   findAll(): SubscriptionRecord[] {
     const rows = this.db
-      .prepare('SELECT id, email, webhook_url, created_at FROM subscriptions ORDER BY id')
-      .all() as Array<{ id: number; email: string; webhook_url: string; created_at: number }>;
+      .prepare(
+        `SELECT id, email, webhook_url, created_at, last_delivery_status, last_delivered_at
+         FROM subscriptions ORDER BY id`
+      )
+      .all() as Array<{
+        id: number;
+        email: string;
+        webhook_url: string;
+        created_at: number;
+        last_delivery_status: DeliveryStatus | null;
+        last_delivered_at: number | null;
+      }>;
 
     return rows.map((r) => ({
       id: r.id,
       email: r.email,
       webhookUrl: r.webhook_url,
       createdAt: r.created_at,
+      lastDeliveryStatus: r.last_delivery_status,
+      lastDeliveredAt: r.last_delivered_at,
     }));
   }
 
   /** Find a single subscription by ID. Returns undefined if not found. */
   findById(id: number): SubscriptionRecord | undefined {
     const row = this.db
-      .prepare('SELECT id, email, webhook_url, created_at FROM subscriptions WHERE id = ?')
-      .get(id) as { id: number; email: string; webhook_url: string; created_at: number } | undefined;
+      .prepare(
+        `SELECT id, email, webhook_url, created_at, last_delivery_status, last_delivered_at
+         FROM subscriptions WHERE id = ?`
+      )
+      .get(id) as
+      | {
+          id: number;
+          email: string;
+          webhook_url: string;
+          created_at: number;
+          last_delivery_status: DeliveryStatus | null;
+          last_delivered_at: number | null;
+        }
+      | undefined;
 
     if (!row) return undefined;
-    return { id: row.id, email: row.email, webhookUrl: row.webhook_url, createdAt: row.created_at };
+    return {
+      id: row.id,
+      email: row.email,
+      webhookUrl: row.webhook_url,
+      createdAt: row.created_at,
+      lastDeliveryStatus: row.last_delivery_status,
+      lastDeliveredAt: row.last_delivered_at,
+    };
+  }
+
+  /**
+   * Record the outcome of the most recent delivery attempt for a subscription.
+   * Returns the updated record, or undefined if the ID was not found.
+   */
+  updateDeliveryStatus(
+    id: number,
+    status: DeliveryStatus,
+    deliveredAt: number = Date.now()
+  ): SubscriptionRecord | undefined {
+    const result = this.db
+      .prepare(
+        `UPDATE subscriptions
+         SET last_delivery_status = ?, last_delivered_at = ?
+         WHERE id = ?`
+      )
+      .run(status, deliveredAt, id);
+    if (result.changes === 0) return undefined;
+    return this.findById(id);
   }
 
   /**

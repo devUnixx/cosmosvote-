@@ -170,6 +170,44 @@ export async function fetchTokenDecimals(): Promise<number> {
   return Number(result);
 }
 
+export async function fetchTokenTotalSupply(): Promise<bigint> {
+  const result = await simulateCall(
+    config.tokenContractId,
+    'total_supply'
+  );
+  return BigInt(String(result));
+}
+
+export interface TokenHolderBalance {
+  address: string;
+  balance: bigint;
+}
+
+/**
+ * Fetches balances for a list of holder addresses so the governance
+ * distribution dashboard can compute top-10 concentration and the Gini
+ * coefficient off-chain. Failed lookups are skipped rather than aborting.
+ */
+export async function fetchTokenHolders(
+  addresses: string[]
+): Promise<TokenHolderBalance[]> {
+  const results = await Promise.allSettled(
+    addresses.map(async (address) => ({
+      address,
+      balance: await fetchTokenBalance(address),
+    }))
+  );
+  return results
+    .filter((r): r is PromiseFulfilledResult<TokenHolderBalance> => {
+      if (r.status === 'rejected') {
+        console.error('[fetchTokenHolders] failed to fetch balance:', r.reason);
+        return false;
+      }
+      return true;
+    })
+    .map(r => r.value);
+}
+
 export async function fetchDelegation(owner: string): Promise<string | null> {
   try {
     const result = await simulateCall(

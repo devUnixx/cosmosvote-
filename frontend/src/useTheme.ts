@@ -78,6 +78,31 @@ export function useTheme(): UseThemeReturn {
     return () => window.removeEventListener('storage', handler);
   }, []);
 
+  // Follow OS/browser preference changes when the user has not made an explicit choice
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handler = (e: MediaQueryListEvent) => {
+      let hasStored = false;
+      try {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        hasStored = stored === 'light' || stored === 'dark';
+      } catch {
+        // localStorage unavailable — treat as no explicit preference
+      }
+      if (!hasStored) {
+        setThemeState(e.matches ? 'dark' : 'light');
+      }
+    };
+    if (mediaQuery.addEventListener) {
+      mediaQuery.addEventListener('change', handler);
+      return () => mediaQuery.removeEventListener('change', handler);
+    }
+    // Legacy Safari fallback
+    mediaQuery.addListener(handler);
+    return () => mediaQuery.removeListener(handler);
+  }, []);
+
   const setTheme = useCallback((value: Theme | ((prev: Theme) => Theme)) => {
     setThemeState(prev => {
       const next = typeof value === 'function' ? value(prev) : value;

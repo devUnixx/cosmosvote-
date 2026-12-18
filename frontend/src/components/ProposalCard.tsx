@@ -44,6 +44,9 @@ function quorumPct(p: Proposal): number {
 /**
  * Returns a human-readable countdown string for the given Unix timestamp (seconds).
  * Returns null if the timestamp is in the past (i.e. voting has ended).
+ *
+ * - More than 1 hour remaining: days, hours, minutes
+ * - Within 1 hour: minutes and seconds
  */
 function getCountdown(
   endTimeSec: bigint,
@@ -53,31 +56,69 @@ function getCountdown(
   const diffSec = Number(endTimeSec) - nowSec;
   if (diffSec <= 0) return null;
 
-  const days = Math.floor(diffSec / 86400);
-  const hours = Math.floor((diffSec % 86400) / 3600);
-  const minutes = Math.floor((diffSec % 3600) / 60);
-
   const parts: string[] = [];
-  if (days > 0) parts.push(t('proposal.countdown.days', { count: days }));
-  if (hours > 0) parts.push(t('proposal.countdown.hours', { count: hours }));
-  if (days === 0) parts.push(t('proposal.countdown.minutes', { count: minutes })); // show minutes only when < 1 day
+
+  if (diffSec > 3600) {
+    const days = Math.floor(diffSec / 86400);
+    const hours = Math.floor((diffSec % 86400) / 3600);
+    const minutes = Math.floor((diffSec % 3600) / 60);
+    if (days > 0) parts.push(t('proposal.countdown.days', { count: days }));
+    if (hours > 0) parts.push(t('proposal.countdown.hours', { count: hours }));
+    parts.push(t('proposal.countdown.minutes', { count: minutes }));
+  } else {
+    const minutes = Math.floor(diffSec / 60);
+    const seconds = diffSec % 60;
+    parts.push(t('proposal.countdown.minutes', { count: minutes }));
+    parts.push(t('proposal.countdown.seconds', { count: seconds }));
+  }
+
   return t('proposal.countdown.remaining', { time: parts.join(' ') });
 }
 
 /**
  * CountdownTimer renders a live countdown for Active proposals.
- * Updates every 60 seconds and announces time remaining to screen readers via aria-live.
+ * Updates every second, stops at expiry, and announces time remaining to
+ * screen readers via aria-live. Respects prefers-reduced-motion by disabling
+ * the pulse animation while still updating the text.
  */
 function CountdownTimer({ endTime }: { endTime: bigint }) {
   const { t } = useI18n();
   const [countdown, setCountdown] = useState<string | null>(() => getCountdown(endTime, t));
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
-    // Refresh immediately on mount, then every 60 s
-    const tick = () => setCountdown(getCountdown(endTime, t));
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const update = () => setReducedMotion(mq.matches);
+    update();
+    if (mq.addEventListener) {
+      mq.addEventListener('change', update);
+      return () => mq.removeEventListener('change', update);
+    }
+    mq.addListener(update);
+    return () => mq.removeListener(update);
+  }, []);
+
+  useEffect(() => {
+    let id: ReturnType<typeof setInterval> | null = null;
+
+    const tick = () => {
+      const next = getCountdown(endTime, t);
+      setCountdown(next);
+      if (next === null && id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+
     tick();
-    const id = setInterval(tick, 60_000);
-    return () => clearInterval(id);
+    if (getCountdown(endTime, t) !== null) {
+      id = setInterval(tick, 1000);
+    }
+
+    return () => {
+      if (id !== null) clearInterval(id);
+    };
   }, [endTime, t]);
 
   if (countdown === null) {
@@ -97,6 +138,11 @@ function CountdownTimer({ endTime }: { endTime: bigint }) {
       aria-live="polite"
       aria-label={t('proposal.timeRemaining', { time: countdown })}
       title={t('proposal.votingEnds', { date: formatDate(endTime) })}
+      style={
+        reducedMotion
+          ? undefined
+          : { animation: 'countdownPulse 1s ease-in-out infinite', display: 'inline-block' }
+      }
     >
       ⏱ {countdown}
     </span>

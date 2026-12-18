@@ -53,19 +53,19 @@ export function DelegationPanel({ walletAddress }: Props) {
     <section
       aria-label="Delegation management"
       style={{
-        background: '#fff',
-        border: '1px solid #e2e8f0',
+        background: 'var(--color-surface)',
+        border: '1px solid var(--color-border)',
         borderRadius: 10,
         padding: '1.25rem',
         marginBottom: '1.5rem',
       }}
     >
-      <h2 style={{ margin: '0 0 1rem', fontSize: '1rem', color: '#1e293b' }}>
+      <h2 style={{ margin: '0 0 1rem', fontSize: '1rem', color: 'var(--color-text)' }}>
         🗳️ Vote Delegation
       </h2>
 
       {loading ? (
-        <p style={{ color: '#64748b', fontSize: '0.875rem' }}>Loading delegation status…</p>
+        <p style={{ color: 'var(--color-text-muted)', fontSize: '0.875rem' }}>Loading delegation status…</p>
       ) : (
         <>
           {/* Current delegation status */}
@@ -73,8 +73,8 @@ export function DelegationPanel({ walletAddress }: Props) {
             role="status"
             aria-live="polite"
             style={{
-              background: currentDelegate ? '#eff6ff' : '#f8fafc',
-              border: `1px solid ${currentDelegate ? '#bfdbfe' : '#e2e8f0'}`,
+              background: currentDelegate ? 'var(--color-info-bg)' : 'var(--color-surface-alt)',
+              border: `1px solid ${currentDelegate ? 'var(--color-info-border)' : 'var(--color-border)'}`,
               borderRadius: 8,
               padding: '0.75rem 1rem',
               marginBottom: '1rem',
@@ -83,31 +83,31 @@ export function DelegationPanel({ walletAddress }: Props) {
           >
             {currentDelegate ? (
               <>
-                <span style={{ color: '#1d4ed8', fontWeight: 600 }}>Delegating to: </span>
-                <code style={{ color: '#1e293b', wordBreak: 'break-all' }}>
+                <span style={{ color: 'var(--color-info)', fontWeight: 600 }}>Delegating to: </span>
+                <code style={{ color: 'var(--color-text)', wordBreak: 'break-all' }}>
                   {currentDelegate.slice(0, 8)}…{currentDelegate.slice(-6)}
                 </code>
                 <span
                   title={currentDelegate}
-                  style={{ marginLeft: '0.5rem', cursor: 'help', color: '#64748b' }}
+                  style={{ marginLeft: '0.5rem', cursor: 'help', color: 'var(--color-text-muted)' }}
                   aria-label={`Full address: ${currentDelegate}`}
                 >
                   ℹ️
                 </span>
               </>
             ) : (
-              <span style={{ color: '#64748b' }}>No active delegation — you vote with your own balance.</span>
+              <span style={{ color: 'var(--color-text-muted)' }}>No active delegation — you vote with your own balance.</span>
             )}
           </div>
 
           {/* Success / error messages */}
           {success && (
-            <p role="status" style={{ color: '#16a34a', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
+            <p role="status" style={{ color: 'var(--color-success)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
               ✅ {success}
             </p>
           )}
           {error && (
-            <p role="alert" style={{ color: '#dc2626', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
+            <p role="alert" style={{ color: 'var(--color-danger)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
               ⚠️ {error}
             </p>
           )}
@@ -118,7 +118,7 @@ export function DelegationPanel({ walletAddress }: Props) {
               {!currentDelegate && (
                 <button
                   onClick={() => { setPanelState('delegating'); setSuccess(null); }}
-                  style={btnStyle('#2563eb')}
+                  style={btnStyle('var(--color-primary)')}
                   aria-label="Set a delegate for your voting power"
                 >
                   Delegate voting power
@@ -127,7 +127,7 @@ export function DelegationPanel({ walletAddress }: Props) {
               {currentDelegate && (
                 <button
                   onClick={() => { setPanelState('revoking'); setSuccess(null); }}
-                  style={btnStyle('#dc2626')}
+                  style={btnStyle('var(--color-danger)')}
                   aria-label="Revoke current delegation"
                 >
                   Revoke delegation
@@ -139,7 +139,7 @@ export function DelegationPanel({ walletAddress }: Props) {
           {/* Delegate form */}
           {panelState === 'delegating' && (
             <form onSubmit={handleDelegate} style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-              <label htmlFor="delegate-address" style={{ fontSize: '0.8rem', color: '#475569', fontWeight: 600 }}>
+              <label htmlFor="delegate-address" style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
                 Delegate address (Stellar G… address)
               </label>
               <input
@@ -151,18 +151,20 @@ export function DelegationPanel({ walletAddress }: Props) {
                 autoComplete="off"
                 style={{
                   padding: '0.5rem 0.75rem',
-                  border: '1px solid #cbd5e1',
+                  border: '1px solid var(--color-border-strong)',
                   borderRadius: 6,
                   fontSize: '0.875rem',
                   fontFamily: 'monospace',
+                  background: 'var(--color-input-bg)',
+                  color: 'var(--color-text)',
                 }}
               />
               <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <button type="submit" style={btnStyle('#2563eb')}>Confirm delegation</button>
+                <button type="submit" style={btnStyle('var(--color-primary)')}>Confirm delegation</button>
                 <button
                   type="button"
                   onClick={() => { setPanelState('idle'); setDelegateInput(''); setError(null); }}
-                  style={btnStyle('#64748b')}
+                  style={btnStyle('var(--color-text-muted)')}
                 >
                   Cancel
                 </button>
@@ -173,14 +175,14 @@ export function DelegationPanel({ walletAddress }: Props) {
           {/* Revoke confirmation */}
           {panelState === 'revoking' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-              <p style={{ fontSize: '0.875rem', color: '#374151', margin: 0 }}>
+              <p style={{ fontSize: '0.875rem', color: 'var(--color-text-secondary)', margin: 0 }}>
                 Are you sure you want to revoke your delegation? Your voting power will return to your account.
               </p>
               <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <button onClick={handleRevoke} style={btnStyle('#dc2626')}>Yes, revoke</button>
+                <button onClick={handleRevoke} style={btnStyle('var(--color-danger)')}>Yes, revoke</button>
                 <button
                   onClick={() => { setPanelState('idle'); setError(null); }}
-                  style={btnStyle('#64748b')}
+                  style={btnStyle('var(--color-text-muted)')}
                 >
                   Cancel
                 </button>
@@ -196,7 +198,7 @@ export function DelegationPanel({ walletAddress }: Props) {
 function btnStyle(bg: string): React.CSSProperties {
   return {
     background: bg,
-    color: '#fff',
+    color: 'var(--color-on-primary)',
     border: 'none',
     borderRadius: 6,
     padding: '0.4rem 0.85rem',

@@ -25,12 +25,14 @@ interface Props {
 }
 
 // ─── Colour-blind safe palette (Wong 2011) ───────────────────────────────────
+// All colours are exposed as CSS custom properties so they adapt to dark mode.
 const COLORS = {
-  passed: '#009E73',   // bluish-green
-  rejected: '#D55E00', // vermilion
-  active: '#0072B2',   // blue
-  bar: '#56B4E9',      // sky-blue
-  barBg: '#E0E0E0',
+  passed: 'var(--color-passed, #009E73)',     // bluish-green
+  rejected: 'var(--color-rejected, #D55E00)', // vermilion
+  active: 'var(--color-active, #0072B2)',     // blue
+  bar: 'var(--color-bar, #56B4E9)',           // sky-blue
+  barBg: 'var(--color-bar-bg, #E0E0E0)',
+  onColor: 'var(--text-on-color, #fff)',
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -211,7 +213,7 @@ function PassRateBar({ passCount, rejectCount }: { passCount: number; rejectCoun
           title={`Passed: ${passCount}`}
         >
           {passPct >= 15 && (
-            <span style={{ fontSize: '0.65rem', color: '#fff', fontWeight: 600 }}>✓ {passPct}%</span>
+            <span style={{ fontSize: '0.65rem', color: COLORS.onColor, fontWeight: 600 }}>✓ {passPct}%</span>
           )}
         </div>
         <div
@@ -219,7 +221,7 @@ function PassRateBar({ passCount, rejectCount }: { passCount: number; rejectCoun
           title={`Rejected: ${rejectCount}`}
         >
           {rejectPct >= 15 && (
-            <span style={{ fontSize: '0.65rem', color: '#fff', fontWeight: 600 }}>✗ {rejectPct}%</span>
+            <span style={{ fontSize: '0.65rem', color: COLORS.onColor, fontWeight: 600 }}>✗ {rejectPct}%</span>
           )}
         </div>
       </div>
@@ -269,6 +271,22 @@ export function GovernanceAnalytics({ proposals, decimals, votedMap, onRefresh }
           <span style={{ fontSize: '0.7rem', color: 'var(--text-muted, #94a3b8)' }}>
             Updated {lastRefreshed.toLocaleTimeString()}
           </span>
+          <a
+            href="#token-distribution"
+            aria-label="Open token distribution dashboard"
+            style={{
+              background: 'var(--bg-card, #fff)',
+              border: '1px solid var(--border-color, #d1d5db)',
+              borderRadius: 6,
+              padding: '0.25rem 0.6rem',
+              fontSize: '0.75rem',
+              cursor: 'pointer',
+              color: 'var(--text-primary, #1e293b)',
+              textDecoration: 'none',
+            }}
+          >
+            🪙 Token Distribution
+          </a>
           <button
             onClick={() => { onRefresh(); setLastRefreshed(new Date()); }}
             aria-label="Refresh analytics data"
@@ -350,6 +368,38 @@ export function GovernanceAnalytics({ proposals, decimals, votedMap, onRefresh }
         >
           <PassRateBar passCount={data.passCount} rejectCount={data.rejectCount} />
         </div>
+      </div>
+
+      {/* Token distribution dashboard link */}
+      <div
+        id="token-distribution"
+        style={{
+          marginTop: '1rem',
+          background: 'var(--bg-card, #fff)',
+          border: '1px solid var(--border-color, #e2e8f0)',
+          borderRadius: 10,
+          padding: '0.75rem 1rem',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '0.75rem',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span style={{ fontSize: '0.8rem', color: 'var(--text-muted, #64748b)' }}>
+          Want to assess governance decentralization? View voting power concentration and Gini coefficient.
+        </span>
+        <a
+          href="#token-distribution-dashboard"
+          style={{
+            fontSize: '0.75rem',
+            fontWeight: 600,
+            color: 'var(--color-active, #0072B2)',
+            textDecoration: 'none',
+          }}
+        >
+          Open Token Distribution Dashboard →
+        </a>
       </div>
 
       {/* Colour-blindness legend note */}

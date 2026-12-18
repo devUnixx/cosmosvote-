@@ -14,6 +14,13 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { config } from '../config';
+import {
+  listSubscriptions,
+  createSubscription,
+  deleteSubscription,
+  type Subscription,
+  type SubscriptionChannel,
+} from '../services/subscriptions';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -96,6 +103,23 @@ async function syncSubscription(
   }
 }
 
+// ─── Delivery status helpers ──────────────────────────────────────────────────
+
+function deliveryStatusLabel(sub: Subscription): string {
+  const status = sub.lastDeliveryStatus ?? sub.lastDelivery?.status;
+  if (!status) return 'No deliveries yet';
+  const at = sub.lastDeliveryAt ?? sub.lastDelivery?.at;
+  const when = at ? new Date(at).toLocaleString() : '';
+  return when ? `${status} · ${when}` : status;
+}
+
+function deliveryStatusColor(sub: Subscription): string {
+  const status = (sub.lastDeliveryStatus ?? sub.lastDelivery?.status ?? '').toLowerCase();
+  if (status === 'delivered' || status === 'success' || status === 'ok') return 'var(--color-success)';
+  if (status === 'failed' || status === 'error' || status === 'bounced') return 'var(--color-danger)';
+  return 'var(--color-text-muted)';
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 interface Props {
@@ -109,14 +133,42 @@ export function NotificationPreferences({ walletAddress }: Props) {
   const [syncState, setSyncState] = useState<SyncState>('idle');
   const [expanded, setExpanded] = useState(false);
 
+  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
+  const [subsLoading, setSubsLoading] = useState(false);
+  const [subsError, setSubsError] = useState<string | null>(null);
+
+  const [channel, setChannel] = useState<SubscriptionChannel>('email');
+  const [destination, setDestination] = useState('');
+  const [adding, setAdding] = useState(false);
+
   // Reload prefs if the wallet changes
   useEffect(() => {
     setPrefs(loadPrefs(walletAddress));
     setSyncState('idle');
   }, [walletAddress]);
 
+  // Load current subscriptions from the backend API
+  const loadSubscriptions = useCallback(async () => {
+    if (!walletAddress) return;
+    setSubsLoading(true);
+    setSubsError(null);
+    try {
+      const list = await listSubscriptions(walletAddress);
+      setSubscriptions(list);
+    } catch {
+      setSubsError('Could not load subscriptions');
+    } finally {
+      setSubsLoading(false);
+    }
+  }, [walletAddress]);
+
+  useEffect(() => {
+    void loadSubscriptions();
+  }, [loadSubscriptions]);
+
   const handleToggle = useCallback(
     async (event: keyof NotificationPrefs) => {
+      const prev = prefs;
       const next: NotificationPrefs = { ...prefs, [event]: !prefs[event] };
       setPrefs(next);
       savePrefs(walletAddress, next);
@@ -126,6 +178,9 @@ export function NotificationPreferences({ walletAddress }: Props) {
         await syncSubscription(walletAddress, next);
         setSyncState('ok');
       } catch {
+        // Roll back optimistic update
+        setPrefs(prev);
+        savePrefs(walletAddress, prev);
         setSyncState('error');
       }
     },
@@ -133,6 +188,7 @@ export function NotificationPreferences({ walletAddress }: Props) {
   );
 
   const handleUnsubscribeAll = useCallback(async () => {
+    const prev = prefs;
     const next = { ...DEFAULT_PREFS };
     setPrefs(next);
     savePrefs(walletAddress, next);
@@ -141,9 +197,57 @@ export function NotificationPreferences({ walletAddress }: Props) {
       await syncSubscription(walletAddress, next);
       setSyncState('ok');
     } catch {
+      setPrefs(prev);
+      savePrefs(walletAddress, prev);
       setSyncState('error');
     }
-  }, [walletAddress]);
+  }, [prefs, walletAddress]);
+
+  const handleAddSubscription = useCallback(async () => {
+    const trimmed = destination.trim();
+    if (!trimmed || adding) return;
+    const tempId = `temp-${Date.now()}`;
+    const optimistic: Subscription = {
+      id: tempId,
+      address: walletAddress,
+      channel,
+      destination: trimmed,
+      events: (Object.keys(prefs) as (keyof NotificationPrefs)[]).filter(k => prefs[k]),
+    };
+    setSubscriptions(prev => [...prev, optimistic]);
+    setDestination('');
+    setAdding(true);
+    setSubsError(null);
+    try {
+      const created = await createSubscription({
+        address: walletAddress,
+        channel,
+        destination: trimmed,
+        events: optimistic.events,
+      });
+      setSubscriptions(prev => prev.map(s => (s.id === tempId ? created : s)));
+    } catch {
+      // Roll back optimistic add
+      setSubscriptions(prev => prev.filter(s => s.id !== tempId));
+      setDestination(trimmed);
+      setSubsError('Could not add subscription');
+    } finally {
+      setAdding(false);
+    }
+  }, [adding, channel, destination, prefs, walletAddress]);
+
+  const handleRemoveSubscription = useCallback(async (sub: Subscription) => {
+    const prev = subscriptions;
+    setSubscriptions(list => list.filter(s => s.id !== sub.id));
+    setSubsError(null);
+    try {
+      await deleteSubscription(sub.id);
+    } catch {
+      // Roll back optimistic removal
+      setSubscriptions(prev);
+      setSubsError('Could not remove subscription');
+    }
+  }, [subscriptions]);
 
   const hasAny = Object.values(prefs).some(Boolean);
 
@@ -152,9 +256,10 @@ export function NotificationPreferences({ walletAddress }: Props) {
       aria-label="Notification preferences"
       style={{
         marginTop: '0.75rem',
-        border: '1px solid #e2e8f0',
+        border: '1px solid var(--color-border)',
         borderRadius: 8,
         overflow: 'hidden',
+        background: 'var(--color-surface)',
       }}
     >
       {/* Header / toggle */}
@@ -169,37 +274,37 @@ export function NotificationPreferences({ walletAddress }: Props) {
           justifyContent: 'space-between',
           alignItems: 'center',
           padding: '0.6rem 0.85rem',
-          background: '#f8fafc',
+          background: 'var(--color-surface-alt)',
           border: 'none',
           cursor: 'pointer',
           fontSize: '0.82rem',
           fontWeight: 600,
-          color: '#374151',
+          color: 'var(--color-text)',
           textAlign: 'left',
         }}
       >
-        <span>🔔 Notifications {hasAny && <span style={{ color: '#2563eb' }}>({Object.values(prefs).filter(Boolean).length} active)</span>}</span>
+        <span>🔔 Notifications {hasAny && <span style={{ color: 'var(--color-primary)' }}>({Object.values(prefs).filter(Boolean).length} active)</span>}</span>
         <span aria-hidden="true">{expanded ? '▲' : '▼'}</span>
       </button>
 
       {expanded && (
         <div
           id="notif-prefs-body"
-          style={{ padding: '0.75rem 0.85rem', background: '#fff' }}
+          style={{ padding: '0.75rem 0.85rem', background: 'var(--color-surface)' }}
         >
           {/* Sync status */}
           {syncState === 'syncing' && (
-            <p style={{ fontSize: '0.72rem', color: '#64748b', margin: '0 0 0.5rem' }} aria-live="polite">
+            <p style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)', margin: '0 0 0.5rem' }} aria-live="polite">
               ⏳ Saving preferences…
             </p>
           )}
           {syncState === 'ok' && (
-            <p style={{ fontSize: '0.72rem', color: '#16a34a', margin: '0 0 0.5rem' }} aria-live="polite">
+            <p style={{ fontSize: '0.72rem', color: 'var(--color-success)', margin: '0 0 0.5rem' }} aria-live="polite">
               ✅ Preferences saved
             </p>
           )}
           {syncState === 'error' && (
-            <p style={{ fontSize: '0.72rem', color: '#dc2626', margin: '0 0 0.5rem' }} role="alert">
+            <p style={{ fontSize: '0.72rem', color: 'var(--color-danger)', margin: '0 0 0.5rem' }} role="alert">
               ⚠️ Could not sync to server — preferences saved locally
             </p>
           )}
@@ -210,7 +315,7 @@ export function NotificationPreferences({ walletAddress }: Props) {
               <li key={event} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <label
                   htmlFor={`notif-${event}`}
-                  style={{ fontSize: '0.8rem', color: '#374151', cursor: 'pointer', flex: 1 }}
+                  style={{ fontSize: '0.8rem', color: 'var(--color-text)', cursor: 'pointer', flex: 1 }}
                 >
                   {PREF_LABELS[event]}
                 </label>
@@ -227,7 +332,7 @@ export function NotificationPreferences({ walletAddress }: Props) {
                     height: 22,
                     borderRadius: 11,
                     border: 'none',
-                    background: prefs[event] ? '#2563eb' : '#d1d5db',
+                    background: prefs[event] ? 'var(--color-primary)' : 'var(--color-border)',
                     cursor: 'pointer',
                     position: 'relative',
                     transition: 'background 0.2s',
@@ -244,7 +349,7 @@ export function NotificationPreferences({ walletAddress }: Props) {
                       width: 16,
                       height: 16,
                       borderRadius: '50%',
-                      background: '#fff',
+                      background: 'var(--color-surface)',
                       transition: 'left 0.2s',
                       boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
                     }}
@@ -262,8 +367,8 @@ export function NotificationPreferences({ walletAddress }: Props) {
               style={{
                 marginTop: '0.75rem',
                 background: 'none',
-                color: '#dc2626',
-                border: '1px solid #fca5a5',
+                color: 'var(--color-danger)',
+                border: '1px solid var(--color-danger-border)',
                 borderRadius: 5,
                 padding: '0.3rem 0.7rem',
                 fontSize: '0.75rem',
@@ -274,6 +379,132 @@ export function NotificationPreferences({ walletAddress }: Props) {
               Unsubscribe from all notifications
             </button>
           )}
+
+          {/* Subscription channels */}
+          <div style={{ marginTop: '1rem', borderTop: '1px solid var(--color-border)', paddingTop: '0.75rem' }}>
+            <h4 style={{ margin: '0 0 0.5rem', fontSize: '0.8rem', color: 'var(--color-text)' }}>
+              Delivery channels
+            </h4>
+
+            {subsLoading && (
+              <p style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)', margin: '0 0 0.5rem' }} aria-live="polite">
+                ⏳ Loading subscriptions…
+              </p>
+            )}
+            {subsError && (
+              <p style={{ fontSize: '0.72rem', color: 'var(--color-danger)', margin: '0 0 0.5rem' }} role="alert">
+                ⚠️ {subsError}
+              </p>
+            )}
+
+            {subscriptions.length === 0 && !subsLoading ? (
+              <p style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', margin: '0 0 0.5rem' }}>
+                No email or webhook subscriptions yet.
+              </p>
+            ) : (
+              <ul style={{ listStyle: 'none', margin: '0 0 0.6rem', padding: 0, display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                {subscriptions.map(sub => (
+                  <li
+                    key={sub.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.5rem',
+                      padding: '0.4rem 0.5rem',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 6,
+                      background: 'var(--color-surface-alt)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--color-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ fontWeight: 600, textTransform: 'capitalize' }}>{sub.channel}</span>
+                        {' · '}
+                        {sub.destination}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: deliveryStatusColor(sub) }}>
+                        {deliveryStatusLabel(sub)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveSubscription(sub)}
+                      aria-label={`Remove ${sub.channel} subscription ${sub.destination}`}
+                      style={{
+                        background: 'none',
+                        border: '1px solid var(--color-danger-border)',
+                        color: 'var(--color-danger)',
+                        borderRadius: 5,
+                        padding: '0.2rem 0.5rem',
+                        fontSize: '0.72rem',
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {/* Add subscription form */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <select
+                  aria-label="Subscription channel"
+                  value={channel}
+                  onChange={e => setChannel(e.target.value as SubscriptionChannel)}
+                  style={{
+                    fontSize: '0.78rem',
+                    padding: '0.3rem 0.4rem',
+                    borderRadius: 5,
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface)',
+                    color: 'var(--color-text)',
+                  }}
+                >
+                  <option value="email">Email</option>
+                  <option value="webhook">Webhook</option>
+                </select>
+                <input
+                  type={channel === 'email' ? 'email' : 'url'}
+                  aria-label={channel === 'email' ? 'Email address' : 'Webhook URL'}
+                  placeholder={channel === 'email' ? 'you@example.com' : 'https://example.com/hook'}
+                  value={destination}
+                  onChange={e => setDestination(e.target.value)}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: '0.78rem',
+                    padding: '0.3rem 0.4rem',
+                    borderRadius: 5,
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-surface)',
+                    color: 'var(--color-text)',
+                  }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleAddSubscription}
+                disabled={adding || destination.trim().length === 0}
+                style={{
+                  background: 'var(--color-primary)',
+                  color: 'var(--color-on-primary)',
+                  border: 'none',
+                  borderRadius: 5,
+                  padding: '0.35rem 0.7rem',
+                  fontSize: '0.75rem',
+                  cursor: adding || destination.trim().length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: adding || destination.trim().length === 0 ? 0.6 : 1,
+                }}
+              >
+                {adding ? 'Adding…' : `Add ${channel} subscription`}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>
