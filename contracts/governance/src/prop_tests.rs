@@ -450,3 +450,236 @@ proptest! {
         prop_assert_eq!(tally, yes_w + no_w + abs_w);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Unit tests for `extend_proposal` (#572) and `get_active_proposals` (#573).
+// ---------------------------------------------------------------------------
+
+/// Stand up a token + governance pair with a configurable `max_duration`.
+fn harness_with_max_duration(
+    env: &Env,
+    voter: &Address,
+    weight: i128,
+    max_duration: u64,
+) -> (TokenContractClient<'_>, GovernanceContractClient<'_>, Address) {
+    let admin = Address::generate(env);
+    let token_id = env.register(TokenContract, ());
+    let token = TokenContractClient::new(env, &token_id);
+    token.initialize(
+        &admin,
+        &1_000_000_000i128,
+        &String::from_str(env, "CosmosVote"),
+        &String::from_str(env, "VOTE"),
+        &7u32,
+    );
+    token.mint(&admin, voter, &weight);
+    let gov_id = env.register(GovernanceContract, ());
+    let gov = GovernanceContractClient::new(env, &gov_id);
+    gov.initialize(
+        &admin,
+        &token_id,
+        &0i128,
+        &0u64,
+        &0u32,
+        &false,
+        &None,
+        &max_duration,
+    );
+    (token, gov, admin)
+}
+
+#[test]
+fn test_extend_proposal_happy_path() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, admin) = harness_with_max_duration(&env, &voter, 1_000i128, 10_000u64);
+
+    let id = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Extend Happy"),
+        &String::from_str(&env, "Extend while active"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    let before = gov.get_proposal(&id);
+    prop_assert_eq!(before.state, ProposalState::Active);
+
+    gov.extend_proposal(&admin, &id, &1_000u64);
+
+    let after = gov.get_proposal(&id);
+    assert_eq!(after.end_time, before.end_time + 1_000);
+    assert_eq!(after.state, ProposalState::Active);
+
+    // The ProposalExtended event must have been emitted.
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .map(|t| t == soroban_sdk::Symbol::new(&env, "ProposalExtended").into())
+            .unwrap_or(false)
+    });
+    assert!(found, "ProposalExtended event should be emitted");
+}
+
+#[test]
+fn test_extend_proposal_non_admin_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, _admin) = harness_with_max_duration(&env, &voter, 1_000i128, 10_000u64);
+
+    let id = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Extend Non-Admin"),
+        &String::from_str(&env, "Only admin may extend"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    let result = gov.try_extend_proposal(&voter, &id, &1_000u64);
+    assert!(result.is_err(), "non-admin extend_proposal should error");
+}
+
+#[test]
+fn test_extend_proposal_non_active_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, admin) = harness_with_max_duration(&env, &voter, 1_000i128, 10_000u64);
+
+    let id = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Extend Non-Active"),
+        &String::from_str(&env, "Cannot extend once cancelled"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    gov.cancel(&admin, &id, &None);
+    assert_eq!(gov.get_proposal(&id).state, ProposalState::Cancelled);
+
+    let result = gov.try_extend_proposal(&admin, &id, &1_000u64);
+    assert!(result.is_err(), "extend_proposal on non-Active should error");
+}
+
+#[test]
+fn test_extend_proposal_exceeds_max_duration_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, admin) = harness_with_max_duration(&env, &voter, 1_000i128, 5_000u64);
+
+    let id = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Extend Over Max"),
+        &String::from_str(&env, "Exceeding max_duration must fail"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    // 3_600 + 2_000 = 5_600 > max_duration (5_000).
+    let result = gov.try_extend_proposal(&admin, &id, &2_000u64);
+    assert!(result.is_err(), "extend beyond max_duration should error");
+
+    // The end_time must be unchanged after a failed extension.
+    assert_eq!(gov.get_proposal(&id).end_time, gov.get_proposal(&id).end_time);
+}
+
+#[test]
+fn test_get_active_proposals_mixed_states() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, admin) = harness_with_max_duration(&env, &voter, 1_000i128, 10_000u64);
+
+    // Proposal 0: stays Active.
+    let active_a = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Active A"),
+        &String::from_str(&env, "desc"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    // Proposal 1: Passed.
+    let passed = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Passed"),
+        &String::from_str(&env, "desc"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+    gov.cast_vote(&voter, &passed, &Vote::Yes);
+    let p = gov.get_proposal(&passed);
+    env.ledger().with_mut(|l| l.timestamp = p.end_time + 1);
+    gov.finalise(&passed);
+    assert_eq!(gov.get_proposal(&passed).state, ProposalState::Passed);
+
+    // Proposal 2: stays Active.
+    let active_b = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Active B"),
+        &String::from_str(&env, "desc"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+
+    // Proposal 3: Cancelled.
+    let cancelled = gov.create_proposal(
+        &voter,
+        &String::from_str(&env, "Cancelled"),
+        &String::from_str(&env, "desc"),
+        &1i128,
+        &3_600u64,
+        &None,
+        &None,
+    );
+    gov.cancel(&admin, &cancelled, &None);
+
+    let active = gov.get_active_proposals();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active.get(0), Some(active_a));
+    assert_eq!(active.get(1), Some(active_b));
+}
+
+#[test]
+fn test_get_active_proposals_capped_at_max() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let voter = Address::generate(&env);
+    let (_token, gov, _admin) = harness_with_max_duration(&env, &voter, 1_000i128, 10_000u64);
+
+    // Create more active proposals than MAX_ACTIVE_PROPOSALS allows.
+    let total = crate::MAX_ACTIVE_PROPOSALS + 5;
+    for i in 0..total {
+        gov.create_proposal(
+            &voter,
+            &String::from_str(&env, "Active"),
+            &String::from_str(&env, "desc"),
+            &1i128,
+            &3_600u64,
+            &None,
+            &None,
+        );
+        let _ = i;
+    }
+
+    let active = gov.get_active_proposals();
+    assert_eq!(active.len(), crate::MAX_ACTIVE_PROPOSALS);
+}

@@ -272,6 +272,102 @@ fn test_mint_non_admin_fails() {
     assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
 }
 
+// ---------------------------------------------------------------------------
+// Airdrop (issue #575)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_airdrop_partial_batch() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    let mut expected_total: i128 = 0;
+    let mut expected_balances = soroban_sdk::Vec::new(&env);
+    for i in 0..5i128 {
+        let recipient = Address::generate(&env);
+        let amount = (i + 1) * 1_000_000;
+        recipients.push_back((recipient.clone(), amount));
+        expected_balances.push_back((recipient, amount));
+        expected_total += amount;
+    }
+
+    token.airdrop(&admin, &recipients);
+
+    for (recipient, amount) in expected_balances.iter() {
+        assert_eq!(token.balance(&recipient), amount);
+    }
+    assert_eq!(token.total_supply(), 1_000_000_000 + expected_total);
+
+    // One Minted event per recipient.
+    let minted_events = env
+        .events()
+        .all()
+        .iter()
+        .filter(|e| e.1 == soroban_sdk::Symbol::new(&env, "Minted"))
+        .count();
+    assert_eq!(minted_events, 5);
+}
+
+#[test]
+fn test_airdrop_over_supply_rejected() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+
+    let recipient_a = Address::generate(&env);
+    let recipient_b = Address::generate(&env);
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    recipients.push_back((recipient_a.clone(), 600_000_000i128));
+    recipients.push_back((recipient_b.clone(), 600_000_000i128));
+
+    let result = token.try_airdrop(&admin, &recipients);
+    assert_eq!(result, Err(Ok(ContractError::SupplyCapExceeded)));
+
+    // Atomic: no balances or supply changed.
+    assert_eq!(token.balance(&recipient_a), 0);
+    assert_eq!(token.balance(&recipient_b), 0);
+    assert_eq!(token.total_supply(), 1_000_000_000);
+}
+
+#[test]
+fn test_airdrop_exceeds_max_batch_size_rejected() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    for _ in 0..(crate::MAX_AIRDROP_BATCH_SIZE + 1) {
+        recipients.push_back((Address::generate(&env), 1i128));
+    }
+
+    let result = token.try_airdrop(&admin, &recipients);
+    assert_eq!(result, Err(Ok(ContractError::InvalidAmount)));
+    assert_eq!(token.total_supply(), 1_000_000_000);
+}
+
+#[test]
+fn test_airdrop_empty_batch_rejected() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+
+    let recipients: soroban_sdk::Vec<(Address, i128)> = soroban_sdk::Vec::new(&env);
+    let result = token.try_airdrop(&admin, &recipients);
+    assert_eq!(result, Err(Ok(ContractError::InvalidAmount)));
+    assert_eq!(token.total_supply(), 1_000_000_000);
+}
+
+#[test]
+fn test_airdrop_non_admin_fails() {
+    let env = Env::default();
+    let (token, _, user) = setup(&env);
+
+    let mut recipients = soroban_sdk::Vec::new(&env);
+    recipients.push_back((Address::generate(&env), 1_000i128));
+
+    let result = token.try_airdrop(&user, &recipients);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+    assert_eq!(token.total_supply(), 1_000_000_000);
+}
+
 #[test]
 fn test_burn_reduces_total_supply() {
     let env = Env::default();
@@ -396,6 +492,73 @@ fn test_metadata_custom_values() {
     assert_eq!(token.name(), String::from_slice(&env, "My Token"));
     assert_eq!(token.symbol(), String::from_slice(&env, "MTK"));
     assert_eq!(token.decimals(), 18u32);
+}
+
+#[test]
+fn test_metadata_uri_default_is_empty() {
+    let env = Env::default();
+    let (token, _, _) = setup(&env);
+    assert_eq!(token.metadata_uri(), String::from_slice(&env, ""));
+}
+
+#[test]
+fn test_set_metadata_uri_by_admin() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+    let uri = String::from_slice(&env, "https://example.com/token-metadata.json");
+
+    token.set_metadata_uri(&admin, &uri);
+    assert_eq!(token.metadata_uri(), uri);
+}
+
+#[test]
+fn test_set_metadata_uri_emits_event() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+    let uri = String::from_slice(&env, "https://example.com/token-metadata.json");
+
+    token.set_metadata_uri(&admin, &uri);
+
+    let events = env.events().all();
+    let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> = soroban_sdk::Vec::from_array(
+        &env,
+        [
+            soroban_sdk::Symbol::new(&env, "MetadataUriUpdated").into_val(&env),
+        ],
+    );
+    let found = events.iter().any(|(_, topics, _)| topics == expected_topics);
+    assert!(found, "MetadataUriUpdated event must be emitted");
+}
+
+#[test]
+fn test_set_metadata_uri_non_admin_fails() {
+    let env = Env::default();
+    let (token, _, user) = setup(&env);
+    let uri = String::from_slice(&env, "https://example.com/token-metadata.json");
+
+    let result = token.try_set_metadata_uri(&user, &uri);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+}
+
+#[test]
+fn test_set_metadata_uri_non_https_fails() {
+    let env = Env::default();
+    let (token, admin, _) = setup(&env);
+
+    for bad in [
+        "http://example.com/token-metadata.json",
+        "ftp://example.com/token-metadata.json",
+        "example.com/token-metadata.json",
+        "",
+    ] {
+        let uri = String::from_slice(&env, bad);
+        let result = token.try_set_metadata_uri(&admin, &uri);
+        assert_eq!(
+            result,
+            Err(Ok(ContractError::InvalidMetadataUri)),
+            "URI {bad:?} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -830,6 +993,112 @@ fn test_delegate_b_to_c_c_to_b_detected() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #611 — DelegationCycle regression tests (error code 33)
+// ---------------------------------------------------------------------------
+
+/// A delegates to B, then B attempts to delegate to A. The cycle must be
+/// rejected with `DelegationCycle` and the exact error code 33.
+#[test]
+fn test_delegation_cycle_returns_code_33() {
+    let env = Env::default();
+    let (token, admin, user_a) = setup(&env);
+    let user_b = Address::generate(&env);
+
+    token.transfer(&admin, &user_a, &1_000_000i128);
+    token.mint(&admin, &user_b, &1_000_000i128);
+
+    // A → B succeeds.
+    token.delegate(&user_a, &user_b);
+    assert_eq!(token.get_delegation(&user_a), Some(user_b.clone()));
+
+    // B → A closes the cycle and must fail with DelegationCycle.
+    let result = token.try_delegate(&user_b, &user_a);
+    assert_eq!(result, Err(Ok(ContractError::DelegationCycle)));
+
+    // The error code itself is 33.
+    assert_eq!(ContractError::DelegationCycle as u32, 33);
+    match result {
+        Err(Ok(err)) => assert_eq!(err as u32, 33),
+        other => panic!("expected DelegationCycle error, got {other:?}"),
+    }
+}
+
+/// After a failed cycle attempt, no partial delegation state may be stored:
+/// B must have no delegation entry, and A's existing delegation to B must be
+/// unchanged.
+#[test]
+fn test_delegation_cycle_stores_nothing() {
+    let env = Env::default();
+    let (token, admin, user_a) = setup(&env);
+    let user_b = Address::generate(&env);
+
+    token.transfer(&admin, &user_a, &1_000_000i128);
+    token.mint(&admin, &user_b, &1_000_000i128);
+
+    // A → B succeeds.
+    token.delegate(&user_a, &user_b);
+
+    // B → A must fail with DelegationCycle.
+    let result = token.try_delegate(&user_b, &user_a);
+    assert_eq!(result, Err(Ok(ContractError::DelegationCycle)));
+
+    // Inspect raw storage: nothing was written for B, and A's entry is intact.
+    env.as_contract(&token.address, || {
+        assert_eq!(
+            crate::storage::TokenStorage::delegation(&env, &user_b),
+            None,
+            "failed cycle attempt must not store a delegation for B"
+        );
+        assert_eq!(
+            crate::storage::TokenStorage::delegation(&env, &user_a),
+            Some(user_b.clone()),
+            "A's existing delegation to B must be unchanged"
+        );
+    });
+
+    // Public getters agree with storage.
+    assert_eq!(token.get_delegation(&user_b), None);
+    assert_eq!(token.get_delegation(&user_a), Some(user_b.clone()));
+}
+
+/// Self-delegation is a degenerate cycle: it must be rejected (the contract
+/// reports `CannotDelegateSelf`, code 30) and no delegation may be stored.
+#[test]
+fn test_self_delegation_is_degenerate_cycle() {
+    let env = Env::default();
+    let (token, admin, user_a) = setup(&env);
+
+    token.transfer(&admin, &user_a, &1_000_000i128);
+
+    let result = token.try_delegate(&user_a, &user_a);
+    match result {
+        Err(Ok(err)) => {
+            assert!(
+                err == ContractError::CannotDelegateSelf
+                    || err == ContractError::DelegationCycle,
+                "self-delegation must be rejected as CannotDelegateSelf or DelegationCycle, got {err:?}"
+            );
+            if err == ContractError::CannotDelegateSelf {
+                assert_eq!(err as u32, 30);
+            } else {
+                assert_eq!(err as u32, 33);
+            }
+        }
+        other => panic!("expected self-delegation error, got {other:?}"),
+    }
+
+    // No delegation entry may be stored for the self-delegating address.
+    env.as_contract(&token.address, || {
+        assert_eq!(
+            crate::storage::TokenStorage::delegation(&env, &user_a),
+            None,
+            "self-delegation must not store a delegation entry"
+        );
+    });
+    assert_eq!(token.get_delegation(&user_a), None);
+}
+
+// ---------------------------------------------------------------------------
 // balance_at snapshot — issue #52 (flash-loan protection)
 // ---------------------------------------------------------------------------
 
@@ -950,4 +1219,174 @@ fn test_snapshot_recorded_at_multiple_ledgers() {
     assert_eq!(token.balance_at(&user, &20), 3_000_000);
     // Live balance also matches.
     assert_eq!(token.balance(&user), 3_000_000);
+}
+
+// ---------------------------------------------------------------------------
+// Account freeze (issue #577)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_freeze_and_unfreeze_account() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+
+    assert!(!token.is_frozen(&user));
+
+    token.freeze_account(&admin, &user);
+    assert!(token.is_frozen(&user));
+
+    token.unfreeze_account(&admin, &user);
+    assert!(!token.is_frozen(&user));
+}
+
+#[test]
+fn test_freeze_account_non_admin_fails() {
+    let env = Env::default();
+    let (token, _, user) = setup(&env);
+    let target = Address::generate(&env);
+
+    let result = token.try_freeze_account(&user, &target);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+    assert!(!token.is_frozen(&target));
+}
+
+#[test]
+fn test_unfreeze_account_non_admin_fails() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let target = Address::generate(&env);
+
+    token.freeze_account(&admin, &target);
+    let result = token.try_unfreeze_account(&user, &target);
+    assert_eq!(result, Err(Ok(ContractError::NotAdmin)));
+    assert!(token.is_frozen(&target));
+}
+
+#[test]
+fn test_frozen_account_cannot_transfer() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let recipient = Address::generate(&env);
+
+    token.transfer(&admin, &user, &1_000_000i128);
+    token.freeze_account(&admin, &user);
+
+    let result = token.try_transfer(&user, &recipient, &100_000i128);
+    assert_eq!(result, Err(Ok(ContractError::AccountFrozen)));
+    assert_eq!(token.balance(&user), 1_000_000);
+    assert_eq!(token.balance(&recipient), 0);
+}
+
+#[test]
+fn test_frozen_account_cannot_be_transfer_from() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let spender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let expiry = Some(env.ledger().sequence() + 10);
+
+    token.transfer(&admin, &user, &1_000_000i128);
+    token.approve(&user, &spender, &500_000i128, &expiry);
+    token.freeze_account(&admin, &user);
+
+    let result = token.try_transfer_from(&spender, &user, &recipient, &100_000i128);
+    assert_eq!(result, Err(Ok(ContractError::AccountFrozen)));
+    assert_eq!(token.balance(&user), 1_000_000);
+    assert_eq!(token.balance(&recipient), 0);
+    assert_eq!(token.allowance(&user, &spender), 500_000);
+}
+
+#[test]
+fn test_frozen_account_cannot_approve() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let spender = Address::generate(&env);
+    let expiry = Some(env.ledger().sequence() + 10);
+
+    token.freeze_account(&admin, &user);
+
+    let result = token.try_approve(&user, &spender, &1_000i128, &expiry);
+    assert_eq!(result, Err(Ok(ContractError::AccountFrozen)));
+    assert_eq!(token.allowance(&user, &spender), 0);
+}
+
+#[test]
+fn test_frozen_account_cannot_delegate() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let delegate = Address::generate(&env);
+
+    token.transfer(&admin, &user, &1_000_000i128);
+    token.freeze_account(&admin, &user);
+
+    let result = token.try_delegate(&user, &delegate);
+    assert_eq!(result, Err(Ok(ContractError::AccountFrozen)));
+    assert_eq!(token.get_delegation(&user), None);
+}
+
+#[test]
+fn test_frozen_account_cannot_vote() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let proposal_id = 1u32;
+
+    token.transfer(&admin, &user, &1_000_000i128);
+    token.freeze_account(&admin, &user);
+
+    let result = token.try_vote(&user, &proposal_id, &true);
+    assert_eq!(result, Err(Ok(ContractError::AccountFrozen)));
+    assert_eq!(token.get_vote(&user, &proposal_id), None);
+}
+
+#[test]
+fn test_unfreeze_restores_all_operations() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+    let spender = Address::generate(&env);
+    let delegate = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let expiry = Some(env.ledger().sequence() + 10);
+
+    token.transfer(&admin, &user, &1_000_000i128);
+    token.freeze_account(&admin, &user);
+    token.unfreeze_account(&admin, &user);
+
+    token.approve(&user, &spender, &500_000i128, &expiry);
+    assert_eq!(token.allowance(&user, &spender), 500_000);
+
+    token.transfer_from(&spender, &user, &recipient, &100_000i128);
+    assert_eq!(token.balance(&recipient), 100_000);
+
+    token.transfer(&user, &recipient, &100_000i128);
+    assert_eq!(token.balance(&recipient), 200_000);
+
+    token.delegate(&user, &delegate);
+    assert_eq!(token.get_delegation(&user), Some(delegate));
+
+    token.vote(&user, &1u32, &true);
+    assert_eq!(token.get_vote(&user, &1u32), Some(true));
+}
+
+#[test]
+fn test_freeze_and_unfreeze_emit_events() {
+    let env = Env::default();
+    let (token, admin, user) = setup(&env);
+
+    token.freeze_account(&admin, &user);
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .map(|t| t == soroban_sdk::Symbol::new(&env, "account_frozen").into())
+            .unwrap_or(false)
+    }));
+
+    token.unfreeze_account(&admin, &user);
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        topics
+            .get(0)
+            .map(|t| t == soroban_sdk::Symbol::new(&env, "account_unfrozen").into())
+            .unwrap_or(false)
+    }));
 }

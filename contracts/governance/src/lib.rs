@@ -3,6 +3,12 @@
 //! Manages the full proposal lifecycle: creation, voting, finalization,
 //! execution, and cancellation. Enforces quorum, prevents double-voting,
 //! and emits on-chain events for every state transition.
+//!
+//! # Soroban gotchas
+//!
+//! Before modifying this contract, review `docs/soroban-gotchas.md` for the
+//! top Soroban-specific development pitfalls (storage TTL expiry, instruction
+//! budget limits, `no_std` constraints, and WASM size limits).
 //! .
 
 #![no_std]
@@ -41,18 +47,28 @@ mod voter_cap_tests;
 mod error_coverage_tests;
 #[cfg(test)]
 mod quorum_tests;
+#[cfg(test)]
+mod regression_tests;
 
-use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, panic_with_error, Address, BytesN, Env, String, Vec};
 
 use events::GovernanceEvents;
 use storage::GovernanceStorage;
-use types::{ContractError, ContractState, GovernanceConfig, Proposal, ProposalState, TreasuryAction, VoteRecord};
+use types::{ContractState, GovernanceConfig, Proposal, ProposalState, TreasuryAction, VoteRecord};
 
-pub use types::Vote;
+pub use types::{ContractError, Vote};
 
 // ---------------------------------------------------------------------------
 // Token interface (cross-contract call)
 // ---------------------------------------------------------------------------
+//
+// Reentrancy review (issue #562): all `TokenClient` calls in this contract
+// (`total_supply`, `balance`, `balance_at`, `get_delegation`) are read-only
+// views. They are invoked during validation, before any governance state is
+// written, and cannot mutate governance storage even if the token contract
+// were malicious. Soroban also forbids re-entrancy into a contract that is
+// currently executing, so a callback into governance from the token contract
+// would be rejected by the host. No additional guards are required here.
 
 mod token_interface {
     use soroban_sdk::{contractclient, Address, Env, Vec};
@@ -73,6 +89,13 @@ pub(crate) use token_interface::TokenClient;
 // ---------------------------------------------------------------------------
 // Treasury interface (cross-contract call)
 // ---------------------------------------------------------------------------
+//
+// Reentrancy review (issue #562): `disburse` is the only state-changing
+// cross-contract call made by governance. It is invoked from `execute()`
+// strictly after the proposal has been persisted as `Executed`
+// (checks-effects-interactions), so a re-entrant `execute()` would fail the
+// `ProposalNotPassed` guard. Soroban's host additionally prevents a contract
+// from being re-entered while it is on the call stack. See `AUDIT.md`.
 
 mod treasury_interface {
     use soroban_sdk::{contractclient, Env};
@@ -117,6 +140,10 @@ impl GovernanceContract {
 
     /// Maximum number of choices allowed in a multi-choice proposal.
     pub const MAX_CHOICES: u32 = 10;
+
+    /// Maximum total voting duration (in seconds) of a proposal, including
+    /// any extensions applied via `extend_proposal`.
+    pub const MAX_PROPOSAL_DURATION_SECS: u64 = 2_592_000;
 
     /// Maximum length (in bytes) of a single choice string.
     pub const MAX_CHOICE_LEN: u32 = 64;
@@ -207,6 +234,7 @@ impl GovernanceContract {
         link: Option<String>,
         treasury_action: Option<TreasuryAction>,
         choices: Vec<String>,
+        execution_payload: Option<ExecutionPayload>,
     ) -> Result<u64, ContractError> {
         proposer.require_auth();
         Self::assert_ready(&env)?;
@@ -226,7 +254,7 @@ impl GovernanceContract {
         if quorum <= 0 {
             return Err(ContractError::InvalidQuorum);
         }
-        if duration < 60 || duration > 2_592_000 {
+        if duration < 60 || duration > Self::MAX_PROPOSAL_DURATION_SECS {
             return Err(ContractError::InvalidDurationRange);
         }
 
@@ -284,12 +312,19 @@ impl GovernanceContract {
             }
         }
 
-        // Cooldown check
+        // Cooldown check.
+        //
+        // The cooldown is enforced purely against on-chain state: the last
+        // proposal timestamp is persisted in contract storage keyed by the
+        // proposer address, and "now" is read from the ledger timestamp. No
+        // caller-supplied or browser-side state is consulted, so the cooldown
+        // spans wallet disconnect/reconnect sessions as long as the same
+        // address is used. `saturating_add` avoids overflow for large cooldowns.
         let cooldown = GovernanceStorage::proposal_cooldown(&env);
         if cooldown > 0 {
             let now = env.ledger().timestamp();
             if let Some(last) = GovernanceStorage::last_proposal_time(&env, &proposer) {
-                if now < last + cooldown {
+                if now < last.saturating_add(cooldown) {
                     return Err(ContractError::ProposalCooldown);
                 }
             }
@@ -302,6 +337,11 @@ impl GovernanceContract {
             }
             // Validate treasury recipient is not the zero address (issue #458)
             Self::assert_valid_recipient(&env, &action.recipient)?;
+        }
+
+        // Validate governance parameter update payload (issue #576)
+        if let Some(ref payload) = execution_payload {
+            Self::validate_execution_payload(&env, payload)?;
         }
 
         let now = env.ledger().timestamp();
@@ -329,8 +369,11 @@ impl GovernanceContract {
             choices,
             winning_choice: None,
             cancellation_reason: None,
+            execution_payload,
         };
 
+        // All token cross-contract reads above are view-only and complete
+        // before any governance state is written (checks-effects-interactions).
         GovernanceStorage::set_proposal(&env, id, &proposal);
         GovernanceStorage::set_proposal_count(&env, id + 1);
         GovernanceStorage::set_active_proposal_count(&env, active_count + 1);
@@ -391,6 +434,74 @@ impl GovernanceContract {
         }
         proposals
     }
+
+    /// Return the IDs of all proposals currently in `Active` state.
+    ///
+    /// The result is bounded by `MAX_ACTIVE_PROPOSALS` to prevent excessive
+    /// return size; iteration stops as soon as that many IDs are collected.
+    pub fn get_active_proposals(env: Env) -> Vec<u64> {
+        let count = GovernanceStorage::proposal_count(&env);
+        let mut active = Vec::new(&env);
+
+        let mut id: u64 = 0;
+        while id < count && active.len() < Self::MAX_ACTIVE_PROPOSALS {
+            if let Some(proposal) = GovernanceStorage::proposal(&env, id) {
+                if proposal.state == ProposalState::Active {
+                    active.push_back(id);
+                }
+            }
+            id += 1;
+        }
+        active
+    }
+
+    /// Extend the voting period of an active proposal. Admin only.
+    ///
+    /// Adds `additional_seconds` to the proposal's `end_time`. Only callable
+    /// while the proposal is `Active`, and the resulting total duration must
+    /// not exceed the configured `max_duration` (2_592_000 seconds).
+    pub fn extend_proposal(
+        env: Env,
+        admin: Address,
+        proposal_id: u64,
+        additional_seconds: u64,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::assert_admin(&env, &admin)?;
+
+        let mut proposal = GovernanceStorage::proposal(&env, proposal_id)
+            .ok_or(ContractError::ProposalNotFound)?;
+
+        if proposal.state != ProposalState::Active {
+            return Err(ContractError::ProposalNotActive);
+        }
+
+        let old_end_time = proposal.end_time;
+        let new_end_time = old_end_time
+            .checked_add(additional_seconds)
+            .ok_or(ContractError::InvalidDurationRange)?;
+
+        let new_duration = new_end_time
+            .checked_sub(proposal.start_time)
+            .ok_or(ContractError::InvalidDurationRange)?;
+        if new_duration > Self::MAX_PROPOSAL_DURATION_SECS {
+            return Err(ContractError::InvalidDurationRange);
+        }
+
+        proposal.end_time = new_end_time;
+        GovernanceStorage::set_proposal(&env, proposal_id, &proposal);
+        GovernanceStorage::bump_proposal_ttl(&env, proposal_id, new_end_time);
+
+        GovernanceEvents::proposal_extended(
+            &env,
+            proposal_id,
+            &admin,
+            old_end_time,
+            new_end_time,
+        );
+        Ok(())
+    }
+=======
 
     /// Amend the title and description of an active proposal before any votes are cast.
     /// Only callable by the original proposer.
@@ -505,6 +616,9 @@ impl GovernanceContract {
             }
         }
 
+        // Reentrancy review (issue #562): the token calls below are read-only
+        // views and all governance state writes happen after them, so no
+        // re-entrancy guard is needed.
         let token = GovernanceStorage::voting_token(&env);
         let token_client = TokenClient::new(&env, &token);
 
@@ -773,14 +887,33 @@ impl GovernanceContract {
             let total_participation = proposal.votes_yes;
             if total_participation >= proposal.quorum {
                 // Find choice with maximum votes (first-past-the-post).
+                // Deterministic tie-breaking (issue #574): when two or more
+                // choices share the highest vote total, the lowest choice
+                // index wins. A `TieBreaking` event is emitted whenever the
+                // rule is applied so the outcome is auditable on-chain.
                 let mut best_index: u32 = 0;
                 let mut best_weight: i128 = GovernanceStorage::choice_votes(&env, proposal_id, 0);
+                let mut tied: Vec<u32> = Vec::new(&env);
+                tied.push_back(0);
                 for i in 1..proposal.choices.len() {
                     let w = GovernanceStorage::choice_votes(&env, proposal_id, i);
                     if w > best_weight {
                         best_weight = w;
                         best_index = i;
+                        tied = Vec::new(&env);
+                        tied.push_back(i);
+                    } else if w == best_weight {
+                        tied.push_back(i);
                     }
+                }
+                if tied.len() > 1 {
+                    GovernanceEvents::tie_breaking(
+                        &env,
+                        proposal_id,
+                        best_index,
+                        best_weight,
+                        &tied,
+                    );
                 }
                 proposal.winning_choice = Some(best_index);
                 proposal.state = ProposalState::Passed;
@@ -803,6 +936,19 @@ impl GovernanceContract {
     }
 
     /// Execute a passed proposal. Admin only.
+    ///
+    /// # Reentrancy review (issue #562)
+    ///
+    /// This is the only governance entrypoint that performs a state-changing
+    /// cross-contract call (`TreasuryClient::disburse`). The call is ordered
+    /// checks-effects-interactions: the proposal is moved to `Executed` and
+    /// persisted *before* the treasury is invoked, so a re-entrant call back
+    /// into governance (e.g. a malicious treasury calling `execute()` again)
+    /// observes `state == Executed` and is rejected with `ProposalNotPassed`.
+    /// Soroban additionally forbids re-entrancy into a contract that is
+    /// currently on the call stack, so this is defence in depth. If the
+    /// treasury call fails, the proposal is rolled back to `ExecutionFailed`
+    /// so the admin can retry once the underlying issue is resolved.
     pub fn execute(env: Env, admin: Address, proposal_id: u64) -> Result<(), ContractError> {
         admin.require_auth();
         Self::assert_admin(&env, &admin)?;
@@ -813,6 +959,13 @@ impl GovernanceContract {
         if proposal.state != ProposalState::Passed && proposal.state != ProposalState::ExecutionFailed {
             return Err(ContractError::ProposalNotPassed);
         }
+
+        // Checks-effects-interactions: mark the proposal as executed and
+        // persist it BEFORE any external call. This prevents a re-entrant
+        // `execute()` from observing a still-`Passed` proposal and disbursing
+        // twice.
+        proposal.state = ProposalState::Executed;
+        GovernanceStorage::set_proposal(&env, proposal_id, &proposal);
 
         // Invoke treasury disbursement if a payload is attached. A failed
         // cross-contract call leaves the proposal in `ExecutionFailed` rather
@@ -831,8 +984,6 @@ impl GovernanceContract {
             }
         }
 
-        proposal.state = ProposalState::Executed;
-        GovernanceStorage::set_proposal(&env, proposal_id, &proposal);
         GovernanceEvents::proposal_executed(&env, proposal_id, &admin);
         Ok(())
     }
@@ -875,6 +1026,13 @@ impl GovernanceContract {
     }
 
     /// Upgrade the governance contract WASM. Admin only.
+    ///
+    /// # Reentrancy review (issue #562)
+    ///
+    /// `update_current_contract_wasm` is a host call that does not invoke any
+    /// user-controlled contract, so no callback can re-enter governance. The
+    /// admin authorization check runs before the host call (checks before
+    /// interactions) and no governance storage is mutated afterwards.
     pub fn upgrade(
         env: Env,
         admin: Address,
@@ -907,6 +1065,8 @@ impl GovernanceContract {
             return Err(ContractError::InvalidQuorum);
         }
 
+        // Reentrancy review (issue #562): `total_supply` is a read-only view
+        // invoked before any governance state is written.
         let token = GovernanceStorage::voting_token(&env);
         let supply = TokenClient::new(&env, &token).total_supply();
         if new_quorum > supply {
@@ -1053,6 +1213,21 @@ impl GovernanceContract {
         GovernanceStorage::paused(&env)
     }
 
+    /// Lightweight liveness check. Read-only; requires no auth.
+    ///
+    /// Returns `true` if the contract is initialized and not paused, and
+    /// `false` if it is initialized but paused.
+    ///
+    /// # Errors
+    /// Fails with [`ContractError::NotInitialized`] if the contract has not been
+    /// initialized, so callers can tell that apart from a paused contract.
+    pub fn ping(env: Env) -> bool {
+        if GovernanceStorage::contract_state(&env) != ContractState::Ready {
+            panic_with_error!(&env, ContractError::NotInitialized);
+        }
+        !GovernanceStorage::paused(&env)
+    }
+
     /// Returns the vote-concentration circuit breaker threshold in basis points.
     /// A value of 0 means the circuit breaker is disabled.
     pub fn get_concentration_threshold_bps(env: Env) -> u32 {
@@ -1170,6 +1345,16 @@ impl GovernanceContract {
         GovernanceStorage::pending_admin(&env)
     }
 
+    /// Return the pending admin address, if any.
+    ///
+    /// Query function for the two-step admin transfer: returns the address
+    /// stored as `pending_admin` in instance storage, or `None` when no
+    /// transfer is in progress. Requires no authorization, so the pending
+    /// admin can verify they are expected to call `accept_admin`.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        GovernanceStorage::pending_admin(&env)
+    }
+
     /// Return the contract version.
     pub fn version(env: Env) -> (u32, u32, u32) {
         GovernanceStorage::version(&env)
@@ -1196,6 +1381,45 @@ impl GovernanceContract {
         Ok(())
     }
 
+    /// Validate a governance parameter update payload at proposal creation time
+    /// so that invalid values are rejected before voting begins (issue #576).
+    fn validate_execution_payload(
+        env: &Env,
+        payload: &ExecutionPayload,
+    ) -> Result<(), ContractError> {
+        match payload {
+            ExecutionPayload::GovernanceParamUpdate(param) => match param {
+                types::GovernanceParam::Quorum { new_quorum, .. } => {
+                    if *new_quorum <= 0 {
+                        return Err(ContractError::InvalidQuorum);
+                    }
+                    let token = GovernanceStorage::voting_token(env);
+                    let supply = TokenClient::new(env, &token).total_supply();
+                    if *new_quorum > supply {
+                        return Err(ContractError::QuorumExceedsSupply);
+                    }
+                    let min_quorum_bps = GovernanceStorage::min_quorum_bps(env);
+                    if min_quorum_bps > 0 {
+                        let floor = supply
+                            .checked_mul(min_quorum_bps as i128)
+                            .and_then(|v| v.checked_div(10_000))
+                            .ok_or(ContractError::ArithmeticOverflow)?;
+                        if *new_quorum < floor {
+                            return Err(ContractError::QuorumBelowFloor);
+                        }
+                    }
+                }
+                types::GovernanceParam::ProposalCooldown { .. } => {}
+                types::GovernanceParam::MinProposalBalance { new_balance } => {
+                    if *new_balance < 0 {
+                        return Err(ContractError::InsufficientBalance);
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+
     /// Reject the all-zeros Stellar account (zero-address equivalent).
     /// GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF is the strkey
     /// encoding of a 32-byte zeroed public key — no valid keypair can sign for it.
@@ -1210,6 +1434,122 @@ impl GovernanceContract {
             return Err(ContractError::InvalidRecipient);
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for multi-choice tie-breaking (issue #574)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tie_breaking_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::String;
+
+    fn setup(env: &Env) -> (Address, Address) {
+        let admin = Address::generate(env);
+        let token = Address::generate(env);
+        GovernanceContract::initialize(
+            env.clone(),
+            admin.clone(),
+            token,
+            0,
+            0,
+            0,
+            false,
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        (admin, token)
+    }
+
+    fn make_choices(env: &Env) -> Vec<String> {
+        Vec::from_array(
+            env,
+            [
+                String::from_str(env, "Alpha"),
+                String::from_str(env, "Beta"),
+                String::from_str(env, "Gamma"),
+            ],
+        )
+    }
+
+    #[test]
+    fn equal_vote_multi_choice_lowest_index_wins() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, _token) = setup(&env);
+
+        let proposer = Address::generate(&env);
+        let id = GovernanceContract::create_proposal(
+            env.clone(),
+            proposer,
+            String::from_str(&env, "Tie test"),
+            String::from_str(&env, "Equal top votes"),
+            1,
+            60,
+            None,
+            None,
+            make_choices(&env),
+        )
+        .unwrap();
+
+        // Simulate equal top vote totals for choices 1 and 2 (choice 0 has none).
+        GovernanceStorage::set_choice_votes(&env, id, 1, 100);
+        GovernanceStorage::set_choice_votes(&env, id, 2, 100);
+
+        let mut proposal = GovernanceStorage::proposal(&env, id).unwrap();
+        proposal.votes_yes = 200;
+        GovernanceStorage::set_proposal(&env, id, &proposal);
+
+        env.ledger().set_timestamp(env.ledger().timestamp() + 61);
+
+        GovernanceContract::finalise(env.clone(), id).unwrap();
+
+        let finalized = GovernanceStorage::proposal(&env, id).unwrap();
+        assert_eq!(finalized.state, ProposalState::Passed);
+        // Lowest tied index (1) wins deterministically.
+        assert_eq!(finalized.winning_choice, Some(1));
+    }
+
+    #[test]
+    fn equal_vote_multi_choice_all_tied_lowest_index_wins() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_admin, _token) = setup(&env);
+
+        let proposer = Address::generate(&env);
+        let id = GovernanceContract::create_proposal(
+            env.clone(),
+            proposer,
+            String::from_str(&env, "Full tie"),
+            String::from_str(&env, "All choices tied"),
+            1,
+            60,
+            None,
+            None,
+            make_choices(&env),
+        )
+        .unwrap();
+
+        GovernanceStorage::set_choice_votes(&env, id, 0, 50);
+        GovernanceStorage::set_choice_votes(&env, id, 1, 50);
+        GovernanceStorage::set_choice_votes(&env, id, 2, 50);
+
+        let mut proposal = GovernanceStorage::proposal(&env, id).unwrap();
+        proposal.votes_yes = 150;
+        GovernanceStorage::set_proposal(&env, id, &proposal);
+
+        env.ledger().set_timestamp(env.ledger().timestamp() + 61);
+
+        GovernanceContract::finalise(env.clone(), id).unwrap();
+
+        let finalized = GovernanceStorage::proposal(&env, id).unwrap();
+        assert_eq!(finalized.state, ProposalState::Passed);
+        assert_eq!(finalized.winning_choice, Some(0));
     }
 }
 
@@ -1234,6 +1574,7 @@ mod update_min_proposal_balance_tests {
             0,
             false,
             None,
+            0,
             0,
         )
         .unwrap();
@@ -1277,6 +1618,186 @@ mod update_min_proposal_balance_tests {
         let result = GovernanceContract::update_min_proposal_balance(env.clone(), admin, -1);
         assert_eq!(result, Err(ContractError::InsufficientBalance));
         assert_eq!(GovernanceStorage::min_proposal_balance(&env), 100);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for GovernanceParamUpdate proposals (issue #576)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod governance_param_update_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::token::{StellarAssetClient, TokenClient as SacTokenClient};
+
+    fn setup(env: &Env) -> (Address, Address, Address) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let voter = Address::generate(env);
+        let token_id = env.register_stellar_asset_contract_v2(admin.clone()).address();
+        let sac = StellarAssetClient::new(env, &token_id);
+        sac.mint(&voter, &1_000_000);
+
+        GovernanceContract::initialize(
+            env.clone(),
+            admin.clone(),
+            token_id,
+            0,
+            0,
+            0,
+            false,
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        (admin, voter, token_id)
+    }
+
+    #[test]
+    fn propose_vote_execute_updates_cooldown() {
+        let env = Env::default();
+        let (admin, voter, _token) = setup(&env);
+        env.ledger().set_timestamp(1_000);
+
+        let payload = ExecutionPayload::GovernanceParamUpdate(
+            types::GovernanceParam::ProposalCooldown { new_cooldown: 3_600 },
+        );
+
+        let id = GovernanceContract::create_proposal(
+            env.clone(),
+            voter.clone(),
+            String::from_str(&env, "Update cooldown"),
+            String::from_str(&env, "Set cooldown to 3600s"),
+            100,
+            600,
+            None,
+            None,
+            Vec::new(&env),
+            Some(payload),
+        )
+        .unwrap();
+
+        GovernanceContract::cast_vote(env.clone(), voter.clone(), id, Vote::Yes).unwrap();
+
+        env.ledger().set_timestamp(1_000 + 601);
+        GovernanceContract::finalise(env.clone(), id).unwrap();
+
+        GovernanceContract::execute(env.clone(), admin, id).unwrap();
+
+        assert_eq!(GovernanceStorage::proposal_cooldown(&env), 3_600);
+        let proposal = GovernanceContract::get_proposal(env.clone(), id).unwrap();
+        assert_eq!(proposal.state, ProposalState::Executed);
+    }
+
+    #[test]
+    fn propose_vote_execute_updates_min_balance() {
+        let env = Env::default();
+        let (admin, voter, _token) = setup(&env);
+        env.ledger().set_timestamp(1_000);
+
+        let payload = ExecutionPayload::GovernanceParamUpdate(
+            types::GovernanceParam::MinProposalBalance { new_balance: 250 },
+        );
+
+        let id = GovernanceContract::create_proposal(
+            env.clone(),
+            voter.clone(),
+            String::from_str(&env, "Update min balance"),
+            String::from_str(&env, "Set min balance to 250"),
+            100,
+            600,
+            None,
+            None,
+            Vec::new(&env),
+            Some(payload),
+        )
+        .unwrap();
+
+        GovernanceContract::cast_vote(env.clone(), voter.clone(), id, Vote::Yes).unwrap();
+
+        env.ledger().set_timestamp(1_000 + 601);
+        GovernanceContract::finalise(env.clone(), id).unwrap();
+
+        GovernanceContract::execute(env.clone(), admin, id).unwrap();
+
+        assert_eq!(GovernanceStorage::min_proposal_balance(&env), 250);
+    }
+
+    #[test]
+    fn propose_vote_execute_updates_quorum() {
+        let env = Env::default();
+        let (admin, voter, _token) = setup(&env);
+        env.ledger().set_timestamp(1_000);
+
+        // Target proposal whose quorum will be updated.
+        let target_id = GovernanceContract::create_proposal(
+            env.clone(),
+            voter.clone(),
+            String::from_str(&env, "Target"),
+            String::from_str(&env, "Target proposal"),
+            100,
+            600,
+            None,
+            None,
+            Vec::new(&env),
+            None,
+        )
+        .unwrap();
+
+        let payload = ExecutionPayload::GovernanceParamUpdate(
+            types::GovernanceParam::Quorum { proposal_id: target_id, new_quorum: 500 },
+        );
+
+        let id = GovernanceContract::create_proposal(
+            env.clone(),
+            voter.clone(),
+            String::from_str(&env, "Update quorum"),
+            String::from_str(&env, "Set quorum to 500"),
+            100,
+            600,
+            None,
+            None,
+            Vec::new(&env),
+            Some(payload),
+        )
+        .unwrap();
+
+        GovernanceContract::cast_vote(env.clone(), voter.clone(), id, Vote::Yes).unwrap();
+
+        env.ledger().set_timestamp(1_000 + 601);
+        GovernanceContract::finalise(env.clone(), id).unwrap();
+
+        GovernanceContract::execute(env.clone(), admin, id).unwrap();
+
+        let target = GovernanceContract::get_proposal(env.clone(), target_id).unwrap();
+        assert_eq!(target.quorum, 500);
+    }
+
+    #[test]
+    fn invalid_payload_rejected_at_creation() {
+        let env = Env::default();
+        let (_admin, voter, _token) = setup(&env);
+        env.ledger().set_timestamp(1_000);
+
+        let payload = ExecutionPayload::GovernanceParamUpdate(
+            types::GovernanceParam::MinProposalBalance { new_balance: -5 },
+        );
+
+        let result = GovernanceContract::create_proposal(
+            env.clone(),
+            voter,
+            String::from_str(&env, "Bad payload"),
+            String::from_str(&env, "Negative min balance"),
+            100,
+            600,
+            None,
+            None,
+            Vec::new(&env),
+            Some(payload),
+        );
+        assert_eq!(result, Err(ContractError::InsufficientBalance));
     }
 }
 

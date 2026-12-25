@@ -398,3 +398,43 @@ fn test_proposal_cooldown_updated_event() {
     let expected = (admin.clone(), old_cooldown, new_cooldown).into_val(&env);
     assert_eq!(ev.2, expected);
 }
+
+// ---------------------------------------------------------------------------
+// proposal_extended  (issue #572)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_proposal_extended_event() {
+    let env = Env::default();
+    let t = setup(&env);
+    let gov_id = t.governance.address.clone();
+    let voter_a = t.voter_a.clone();
+    let admin = t.admin.clone();
+    let id = create_proposal(&t, &voter_a);
+
+    let old_end_time = t.governance.get_proposal(&id).end_time;
+    let additional_seconds: u64 = 3_600;
+    t.governance.extend_proposal(&admin, &id, &additional_seconds);
+
+    let new_end_time = t.governance.get_proposal(&id).end_time;
+    assert_eq!(new_end_time, old_end_time + additional_seconds);
+
+    let all = env.events().all();
+    let ev = all
+        .iter()
+        .rev()
+        .find(|(cid, topics, _)| {
+            *cid == gov_id
+                && *topics
+                    == vec![
+                        &env,
+                        symbol_short!("gov").into_val(&env),
+                        symbol_short!("extend").into_val(&env),
+                    ]
+        })
+        .expect("proposal_extended event not emitted");
+
+    // Verify payload: (proposal_id, old_end_time, new_end_time)
+    let expected = (id, old_end_time, new_end_time).into_val(&env);
+    assert_eq!(ev.2, expected);
+}

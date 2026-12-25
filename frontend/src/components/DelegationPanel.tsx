@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { fetchDelegation } from '../api';
+import { isValidStellarAddress } from '../utils/stellarAddress';
 
 interface Props {
   walletAddress: string;
@@ -15,19 +16,27 @@ export function DelegationPanel({ walletAddress }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
+  const delegateFormatError =
+    delegateInput.length > 0 && !isValidStellarAddress(delegateInput)
+      ? 'Invalid Stellar address format. Enter a valid G… address (56 characters, valid checksum).'
+      : null;
+
   useEffect(() => {
     setLoading(true);
     fetchDelegation(walletAddress)
       .then(setCurrentDelegate)
-      .catch(() => setCurrentDelegate(null))
+      .catch(() => {
+        setCurrentDelegate(null);
+        setError('Unable to load delegation status. Please try again.');
+      })
       .finally(() => setLoading(false));
   }, [walletAddress]);
 
   function handleDelegate(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (!delegateInput.startsWith('G') || delegateInput.length < 56) {
-      setError('Enter a valid Stellar address (G…)');
+    if (!isValidStellarAddress(delegateInput)) {
+      setError('Invalid Stellar address format. Enter a valid G… address (56 characters, valid checksum).');
       return;
     }
     if (delegateInput === walletAddress) {
@@ -44,9 +53,13 @@ export function DelegationPanel({ walletAddress }: Props) {
 
   function handleRevoke() {
     setError(null);
-    setCurrentDelegate(null);
-    setPanelState('idle');
-    setSuccess('Delegation revoked. Voting power returned to your account.');
+    try {
+      setCurrentDelegate(null);
+      setPanelState('idle');
+      setSuccess('Delegation revoked. Voting power returned to your account.');
+    } catch {
+      setError('Failed to revoke delegation. Please try again.');
+    }
   }
 
   return (
@@ -60,8 +73,8 @@ export function DelegationPanel({ walletAddress }: Props) {
         marginBottom: '1.5rem',
       }}
     >
-      <h2 style={{ margin: '0 0 1rem', fontSize: '1rem', color: 'var(--color-text)' }}>
-        🗳️ Vote Delegation
+      <h2 style={{ margin: '0 0 1rem', fontSize: '1rem', color: '#1e293b' }}>
+        <span aria-hidden="true">🗳️</span> Vote Delegation
       </h2>
 
       {loading ? (
@@ -92,7 +105,7 @@ export function DelegationPanel({ walletAddress }: Props) {
                   style={{ marginLeft: '0.5rem', cursor: 'help', color: 'var(--color-text-muted)' }}
                   aria-label={`Full address: ${currentDelegate}`}
                 >
-                  ℹ️
+                  <span aria-hidden="true">ℹ️</span>
                 </span>
               </>
             ) : (
@@ -102,13 +115,13 @@ export function DelegationPanel({ walletAddress }: Props) {
 
           {/* Success / error messages */}
           {success && (
-            <p role="status" style={{ color: 'var(--color-success)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
-              ✅ {success}
+            <p role="status" style={{ color: '#16a34a', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
+              <span aria-hidden="true">✅</span> {success}
             </p>
           )}
           {error && (
-            <p role="alert" style={{ color: 'var(--color-danger)', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
-              ⚠️ {error}
+            <p role="alert" style={{ color: '#dc2626', fontSize: '0.8rem', marginBottom: '0.75rem' }}>
+              <span aria-hidden="true">⚠️</span> {error}
             </p>
           )}
 
@@ -146,12 +159,17 @@ export function DelegationPanel({ walletAddress }: Props) {
                 id="delegate-address"
                 type="text"
                 value={delegateInput}
-                onChange={e => setDelegateInput(e.target.value.trim())}
+                onChange={e => {
+                  setDelegateInput(e.target.value.trim());
+                  setError(null);
+                }}
                 placeholder="GABC…XYZ"
                 autoComplete="off"
+                aria-invalid={delegateFormatError ? true : undefined}
+                aria-describedby={delegateFormatError ? 'delegate-address-error' : undefined}
                 style={{
                   padding: '0.5rem 0.75rem',
-                  border: '1px solid var(--color-border-strong)',
+                  border: `1px solid ${delegateFormatError ? '#dc2626' : '#cbd5e1'}`,
                   borderRadius: 6,
                   fontSize: '0.875rem',
                   fontFamily: 'monospace',
@@ -159,8 +177,23 @@ export function DelegationPanel({ walletAddress }: Props) {
                   color: 'var(--color-text)',
                 }}
               />
+              {delegateFormatError && (
+                <p
+                  id="delegate-address-error"
+                  role="alert"
+                  style={{ color: '#dc2626', fontSize: '0.8rem', margin: 0 }}
+                >
+                  ⚠️ {delegateFormatError}
+                </p>
+              )}
               <div style={{ display: 'flex', gap: '0.5rem' }}>
-                <button type="submit" style={btnStyle('var(--color-primary)')}>Confirm delegation</button>
+                <button
+                  type="submit"
+                  disabled={delegateFormatError !== null}
+                  style={btnStyle('#2563eb')}
+                >
+                  Confirm delegation
+                </button>
                 <button
                   type="button"
                   onClick={() => { setPanelState('idle'); setDelegateInput(''); setError(null); }}

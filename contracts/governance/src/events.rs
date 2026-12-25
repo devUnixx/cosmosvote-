@@ -68,6 +68,23 @@ impl GovernanceEvents {
         );
     }
 
+    /// Emitted when an admin extends the voting period of an active proposal
+    /// via `extend_proposal()`.
+    ///
+    /// Fields: `(proposal_id, old_end_time, new_end_time)` where
+    /// `new_end_time = old_end_time + additional_seconds`.
+    pub fn proposal_extended(
+        env: &Env,
+        proposal_id: u64,
+        old_end_time: u64,
+        new_end_time: u64,
+    ) {
+        env.events().publish(
+            (symbol_short!("gov"), symbol_short!("extend")),
+            (proposal_id, old_end_time, new_end_time),
+        );
+    }
+
     /// Emitted when a proposal is cancelled via `cancel()`.
     ///
     /// Fields: `(proposal_id, admin, voter_count, reason)` where `reason` is
@@ -297,6 +314,26 @@ impl GovernanceEvents {
         env.events().publish(
             (symbol_short!("gov"), symbol_short!("restrict")),
             (admin.clone(), old_value, new_value),
+        );
+    }
+
+    /// Emitted by `finalise()` when a multi-choice proposal has two or more
+    /// choices tied for the highest vote count and the configured
+    /// tie-breaking rule is applied.
+    ///
+    /// Fields: `(proposal_id, winning_choice, tied_indices)` where
+    /// `winning_choice` is the choice index selected by the tie-breaking rule
+    /// and `tied_indices` lists every choice index that shared the top vote
+    /// count (in ascending index order).
+    pub fn tie_breaking(
+        env: &Env,
+        proposal_id: u64,
+        winning_choice: u32,
+        tied_indices: &soroban_sdk::Vec<u32>,
+    ) {
+        env.events().publish(
+            (symbol_short!("gov"), symbol_short!("tie")),
+            (proposal_id, winning_choice, tied_indices.clone()),
         );
     }
 }

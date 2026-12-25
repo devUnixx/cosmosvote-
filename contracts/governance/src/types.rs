@@ -116,12 +116,38 @@ pub enum ProposalState {
     ExecutionFailed,
 }
 
+/// Governance parameter that can be updated through a governance proposal.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GovernanceParam {
+    /// Minimum quorum required for a proposal to pass.
+    Quorum,
+    /// Cooldown period (in seconds) between proposal creations.
+    Cooldown,
+    /// Minimum token balance required to create a proposal.
+    MinBalance,
+}
+
+/// On-chain governance parameter update payload.
+///
+/// Carried by a proposal and applied on execution by calling the matching
+/// `update_*` entry point on the governance contract itself.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceParamUpdate {
+    pub param: GovernanceParam,
+    pub value: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct ExecutionPayload {
     pub contract: Address,
     pub action: Symbol,
     pub args: Vec<Val>,
+    /// Optional governance parameter update applied on execution.
+    /// `None` for payloads that do not modify governance parameters.
+    pub governance_param_update: Option<GovernanceParamUpdate>,
 }
 
 #[contracttype]
@@ -139,6 +165,28 @@ pub struct Proposal {
     pub start_time: u64,
     pub end_time: u64,
     pub state: ProposalState,
+    /// Ledger sequence at which voting power is snapshotted for this proposal.
+    ///
+    /// Captured as `env.ledger().sequence()` when the proposal is created and
+    /// never mutated afterwards. It is the ledger argument that must be passed
+    /// to the voting token's `balance_at(owner, ledger)` entry point when
+    /// computing vote weight, so that every voter's weight reflects their
+    /// balance at the same point in time regardless of when they vote.
+    ///
+    /// Example (voter or keeper computing vote weight):
+    ///
+    /// ```ignore
+    /// // `token` is the SEP-41 voting token configured in `GovernanceConfig`.
+    /// // `proposal` is the stored `Proposal` being voted on.
+    /// let weight: i128 = token.balance_at(&voter, &proposal.snapshot_ledger);
+    /// if weight <= 0 {
+    ///     return Err(ContractError::NoVotingPower);
+    /// }
+    /// ```
+    ///
+    /// Implementations must not substitute the current ledger sequence here:
+    /// doing so would allow balances acquired after proposal creation to be
+    /// used for voting.
     pub snapshot_ledger: u32,
     pub voter_count: u32,
     /// Optional treasury disbursement to execute on proposal execution.
@@ -182,6 +230,37 @@ pub struct GovernanceConfig {
     pub proposal_cooldown: u64,
     pub restrict_admin_vote: bool,
     pub paused: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Tie-breaking
+// ---------------------------------------------------------------------------
+
+/// Deterministic rule applied when two or more choices in a multi-choice
+/// proposal share the highest vote total.
+///
+/// Binary (Yes/No) proposals are unaffected: they always reject on a tie.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TieBreakingMode {
+    /// The tied choice with the lowest index in `Proposal.choices` wins.
+    LowestIndex,
+    /// The proposal is rejected when the top choices are tied.
+    Reject,
+}
+
+/// Payload emitted with the `TieBreaking` event when the rule is applied.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TieBreakingEvent {
+    pub proposal_id: u64,
+    pub mode: TieBreakingMode,
+    /// Index of the choice that won, or `None` when the proposal was rejected.
+    pub winning_choice: Option<u32>,
+    /// Highest vote total shared by the tied choices.
+    pub tied_votes: i128,
+    /// Number of choices that shared the highest vote total.
+    pub tied_count: u32,
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,8 @@
 
 Full reference for every public function in the CosmosVote governance contract.
 
+> **Events:** For the full field schemas, types, and XDR/JSON encoding of every event emitted by this contract (including `ProposalExtended`), see the authoritative [Event Schema Reference](../events.md). Off-chain indexers should treat `docs/events.md` as the source of truth for event payloads.
+
 ---
 
 ## `initialize`
@@ -190,6 +192,30 @@ Paginated list filtered by `ProposalState`. `limit` is capped at 20.
 
 ---
 
+## `get_active_proposals`
+
+```rust
+pub fn get_active_proposals(env: Env) -> Vec<u64>
+```
+
+Returns the IDs of all proposals currently in the `Active` state. Intended for clients (keeper services, analytics) that would otherwise have to iterate every proposal ID via `get_proposal`.
+
+**Returns:** `Vec<u64>` of active proposal IDs. The result is bounded by `MAX_ACTIVE_PROPOSALS` (the configured `max_active_proposals`, default 100) so the return size stays within Soroban's response limits.
+
+**Authentication:** None — this is a read-only query callable without auth.
+
+**Example**
+
+```rust
+let active_ids = gov.get_active_proposals();
+for id in active_ids {
+    let proposal = gov.get_proposal(&id);
+    // inspect proposal.end_time, proposal.quorum, etc.
+}
+```
+
+---
+
 ## `cast_vote`
 
 ```rust
@@ -356,6 +382,51 @@ Updates the quorum on an active proposal. Only allowed before any votes are cast
 
 ---
 
+## `extend_proposal`
+
+```rust
+pub fn extend_proposal(
+    env: Env,
+    admin: Address,
+    proposal_id: u64,
+    additional_seconds: u64,
+) -> Result<(), ContractError>
+```
+
+Extends the voting window of an `Active` proposal by `additional_seconds`. Admin only. Useful when a critical announcement or low participation requires more time to vote.
+
+**Parameters**
+
+| Name | Type | Description |
+|------|------|-------------|
+| `admin` | `Address` | Must auth; must be the current admin |
+| `proposal_id` | `u64` | Target proposal (must be `Active`) |
+| `additional_seconds` | `u64` | Seconds to add to the proposal's `end_time` |
+
+**Returns:** `Ok(())` on success.
+
+**Events:** Emits `ProposalExtended` with the proposal ID, previous `end_time`, and new `end_time`. See [Event Schema Reference](../events.md) for the full payload schema.
+
+**Errors**
+
+| Code | Error | Condition |
+|------|-------|-----------|
+| 10 | `ProposalNotFound` | Proposal ID does not exist |
+| 11 | `ProposalNotActive` | Proposal is not in Active state |
+| 17 | `InvalidDurationRange` | Resulting total duration exceeds the maximum allowed duration (`max_duration`) |
+| 30 | `NotAdmin` | Caller is not the admin |
+| 40 | `ContractPaused` | Contract is paused |
+| 50 | `ArithmeticOverflow` | `end_time + additional_seconds` overflows `u64` |
+
+**Example**
+
+```rust
+// Extend the voting window by 2 days
+gov.extend_proposal(&admin, &proposal_id, &172_800u64);
+```
+
+---
+
 ## `update_proposal_cooldown`
 
 ```rust
@@ -415,6 +486,29 @@ Completes the admin transfer. Must be called by the pending admin set via `trans
 
 ---
 
+## `get_pending_admin`
+
+```rust
+pub fn get_pending_admin(env: Env) -> Option<Address>
+```
+
+Returns the address currently proposed as the new admin by `transfer_admin`, or `None` if no admin transfer is in progress. The pending admin can use this query to verify they are the intended recipient before calling `accept_admin`.
+
+**Returns:** `Option<Address>` — `Some(address)` while a transfer is pending, `None` otherwise.
+
+**Authentication:** None — this is a read-only query callable without auth.
+
+**Example**
+
+```rust
+// Pending admin verifies they are the intended recipient before accepting
+if gov.get_pending_admin() == Some(pending_admin.clone()) {
+    gov.accept_admin(&pending_admin);
+}
+```
+
+---
+
 ## `pause` / `unpause`
 
 ```rust
@@ -437,6 +531,24 @@ pub fn version(env: Env) -> (u32, u32, u32)
 ```
 
 Read-only accessors for admin address, pending admin (if any), and contract version tuple `(major, minor, patch)`.
+
+**Note:** `pending_admin` is an alias for [`get_pending_admin`](#get_pending_admin); both return `None` when no admin transfer is in progress.
+
+---
+
+## `ping`
+
+```rust
+pub fn ping(env: Env) -> bool
+```
+
+Lightweight liveness check for keepers and monitoring. Read-only, no authentication.
+
+| Contract state | Result |
+|----------------|--------|
+| Initialized, not paused | `true` |
+| Initialized, paused | `false` |
+| Not initialized | Fails with `NotInitialized (2)` |
 
 ---
 

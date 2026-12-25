@@ -33,6 +33,15 @@ impl TokenEvents {
         );
     }
 
+    /// Batch-level summary event emitted once per `airdrop` call, in addition to
+    /// the individual `minted` events emitted for each recipient.
+    pub fn airdropped(env: &Env, admin: &Address, recipients: u32, total: i128) {
+        env.events().publish(
+            (symbol_short!("token"), symbol_short!("airdrop")),
+            (admin.clone(), recipients, total),
+        );
+    }
+
     pub fn burned(env: &Env, admin: &Address, from: &Address, amount: i128) {
         env.events().publish(
             (symbol_short!("token"), symbol_short!("burn")),
@@ -93,6 +102,20 @@ impl TokenEvents {
         env.events().publish(
             (symbol_short!("token"), symbol_short!("upgraded")),
             new_wasm_hash.clone(),
+        );
+    }
+
+    pub fn account_frozen(env: &Env, admin: &Address, account: &Address) {
+        env.events().publish(
+            (symbol_short!("token"), symbol_short!("freeze")),
+            (admin.clone(), account.clone()),
+        );
+    }
+
+    pub fn account_unfrozen(env: &Env, admin: &Address, account: &Address) {
+        env.events().publish(
+            (symbol_short!("token"), symbol_short!("unfreeze")),
+            (admin.clone(), account.clone()),
         );
     }
 }

@@ -2,6 +2,8 @@
 
 Both CosmosVote contracts emit Soroban events on every state transition. This document is the authoritative reference for off-chain indexers, explorers, and frontend consumers.
 
+> **Maintenance requirement:** Whenever a new event is added to `contracts/governance/src/events.rs` (or the treasury/token contracts), this document **must** be updated in the same pull request. See `CONTRIBUTING.md` for the enforcement policy.
+
 ## Encoding
 
 Soroban events are published via `env.events().publish(topics, data)`.
@@ -15,6 +17,13 @@ Soroban events are published via `env.events().publish(topics, data)`.
 - **Booleans** — `ScVal::Bool`.
 - **Enums** — `ScVal::Vec` with a single `ScVal::Symbol` discriminant (e.g., `["Yes"]`).
 
+### XDR notation used below
+
+XDR examples are written in the compact `ScVal` constructor notation used by the
+Stellar SDKs (`scvSymbol`, `scvU64`, `scvI128`, `scvAddress`, `scvString`,
+`scvBool`, `scvVec`, `scvVoid`). `scvI128` takes a `(hi, lo)` pair of `i64`/`u64`
+halves; for values that fit in 64 bits the high half is `0`.
+
 ---
 
 ## Governance Contract
@@ -23,7 +32,7 @@ Contract tag: **`gov`**
 
 ### `initialized`
 
-Emitted once when the governance contract is first set up.
+Emitted once when the governance contract is first set up (`initialize`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -34,6 +43,11 @@ Emitted once when the governance contract is first set up.
 |-------|------------|------|-------------|
 | admin | 0 | Address | Initial admin address |
 | token | 1 | Address | Governance token contract address |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("init")]
+data:   [scvAddress(GABC...ADMIN), scvAddress(CABC...TOKEN)]
+```
 
 ```json
 {
@@ -46,7 +60,7 @@ Emitted once when the governance contract is first set up.
 
 ### `proposal_created`
 
-Emitted when a new proposal is submitted.
+Emitted when a new proposal is submitted (`create_proposal`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -61,6 +75,12 @@ Emitted when a new proposal is submitted.
 | quorum | 3 | i128 | Minimum votes required for validity |
 | end_time | 4 | u64 | Unix timestamp when voting closes |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("created")]
+data:   [scvU64(1), scvAddress(GABC...PROPOSER), scvString("Increase treasury allocation"),
+         scvI128(0, 1000000), scvU64(1748700000)]
+```
+
 ```json
 {
   "topics": ["gov", "created"],
@@ -72,7 +92,7 @@ Emitted when a new proposal is submitted.
 
 ### `vote_cast`
 
-Emitted each time an address casts a vote.
+Emitted each time an address casts a vote (`vote`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -86,6 +106,11 @@ Emitted each time an address casts a vote.
 | vote | 2 | Enum | `"Yes"` \| `"No"` \| `"Abstain"` |
 | weight | 3 | i128 | Token balance used as vote weight |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("voted")]
+data:   [scvU64(1), scvAddress(GABC...VOTER), scvVec([scvSymbol("Yes")]), scvI128(0, 5000000)]
+```
+
 ```json
 {
   "topics": ["gov", "voted"],
@@ -97,7 +122,7 @@ Emitted each time an address casts a vote.
 
 ### `proposal_finalized`
 
-Emitted when a proposal's voting period ends and its outcome is recorded.
+Emitted when a proposal's voting period ends and its outcome is recorded (`finalize_proposal`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -108,6 +133,11 @@ Emitted when a proposal's voting period ends and its outcome is recorded.
 |-------|------------|------|-------------|
 | proposal_id | 0 | u64 | Finalized proposal ID |
 | state | 1 | Enum | `"Passed"` \| `"Rejected"` |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("final")]
+data:   [scvU64(1), scvVec([scvSymbol("Passed")])]
+```
 
 ```json
 {
@@ -120,7 +150,7 @@ Emitted when a proposal's voting period ends and its outcome is recorded.
 
 ### `proposal_executed`
 
-Emitted when a passed proposal is executed by the admin.
+Emitted when a passed proposal is executed by the admin (`execute_proposal`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -131,6 +161,11 @@ Emitted when a passed proposal is executed by the admin.
 |-------|------------|------|-------------|
 | proposal_id | 0 | u64 | Executed proposal ID |
 | admin | 1 | Address | Admin that triggered execution |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("exec")]
+data:   [scvU64(1), scvAddress(GABC...ADMIN)]
+```
 
 ```json
 {
@@ -143,7 +178,7 @@ Emitted when a passed proposal is executed by the admin.
 
 ### `proposal_cancelled`
 
-Emitted when the admin cancels an active proposal.
+Emitted when the admin cancels an active proposal (`cancel_proposal`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -161,11 +196,21 @@ The `reason` field is always present in the payload. When no reason was supplied
 to `cancel()`, it is encoded as `ScVal::Void` (JSON `null`). Off-chain indexers
 should treat `null` as "no reason provided".
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("cancel")]
+data:   [scvU64(1), scvAddress(GABC...ADMIN), scvU32(42), scvString("Duplicate proposal")]
+```
+
 ```json
 {
   "topics": ["gov", "cancel"],
   "data": [1, "GABC...ADMIN", 42, "Duplicate proposal"]
 }
+```
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("cancel")]
+data:   [scvU64(2), scvAddress(GABC...ADMIN), scvU32(0), scvVoid()]
 ```
 
 ```json
@@ -177,9 +222,40 @@ should treat `null` as "no reason provided".
 
 ---
 
+### `proposal_extended`
+
+Emitted when the admin extends the voting deadline of an active proposal
+(`extend_proposal`). The payload records both the previous and the new
+`end_time` so indexers can reconstruct the full timeline of a proposal.
+
+| Field | Topic index | Type | Description |
+|-------|-------------|------|-------------|
+| contract_tag | 0 | Symbol | `"gov"` |
+| event_tag | 1 | Symbol | `"extend"` |
+
+| Field | Data index | Type | Description |
+|-------|------------|------|-------------|
+| proposal_id | 0 | u64 | Extended proposal ID |
+| old_end_time | 1 | u64 | Previous voting deadline (Unix timestamp) |
+| new_end_time | 2 | u64 | New voting deadline (Unix timestamp) |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("extend")]
+data:   [scvU64(1), scvU64(1748700000), scvU64(1749300000)]
+```
+
+```json
+{
+  "topics": ["gov", "extend"],
+  "data": [1, 1748700000, 1749300000]
+}
+```
+
+---
+
 ### `quorum_updated`
 
-Emitted when the quorum threshold for a proposal is changed.
+Emitted when the quorum threshold for a proposal is changed (`set_quorum`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -191,6 +267,11 @@ Emitted when the quorum threshold for a proposal is changed.
 | proposal_id | 0 | u64 | Affected proposal ID |
 | old_quorum | 1 | i128 | Previous quorum value |
 | new_quorum | 2 | i128 | Updated quorum value |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("quorum")]
+data:   [scvU64(1), scvI128(0, 1000000), scvI128(0, 2000000)]
+```
 
 ```json
 {
@@ -218,10 +299,45 @@ address is permitted to cast votes.
 | old_value | 1 | bool | Previous value of `restrict_admin_vote` |
 | new_value | 2 | bool | New value of `restrict_admin_vote` |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("restrict")]
+data:   [scvAddress(GABC...ADMIN), scvBool(false), scvBool(true)]
+```
+
 ```json
 {
   "topics": ["gov", "restrict"],
   "data": ["GABC...ADMIN", false, true]
+}
+```
+
+---
+
+### `voting_token_updated`
+
+Emitted when the admin points the governance contract at a new governance
+token contract (`set_voting_token`).
+
+| Field | Topic index | Type | Description |
+|-------|-------------|------|-------------|
+| contract_tag | 0 | Symbol | `"gov"` |
+| event_tag | 1 | Symbol | `"token"` |
+
+| Field | Data index | Type | Description |
+|-------|------------|------|-------------|
+| old_token | 0 | Address | Previous governance token contract |
+| new_token | 1 | Address | New governance token contract |
+| admin | 2 | Address | Admin that performed the update |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("token")]
+data:   [scvAddress(CABC...OLD), scvAddress(CABC...NEW), scvAddress(GABC...ADMIN)]
+```
+
+```json
+{
+  "topics": ["gov", "token"],
+  "data": ["CABC...OLD", "CABC...NEW", "GABC...ADMIN"]
 }
 ```
 
@@ -244,6 +360,11 @@ ledger sequence alone.
 | current_admin | 0 | Address | Existing admin initiating the transfer |
 | pending_admin | 1 | Address | Nominated successor |
 | timestamp | 2 | u64 | Ledger timestamp when the transfer was initiated |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("propose")]
+data:   [scvAddress(GABC...OLD), scvAddress(GABC...NEW), scvU64(1700000000)]
+```
 
 ```json
 {
@@ -270,6 +391,11 @@ Emitted when the pending admin calls `accept_admin` and the transfer completes
 | new_admin | 1 | Address | New admin that accepted |
 | timestamp | 2 | u64 | Ledger timestamp when the transfer was accepted |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("accept")]
+data:   [scvAddress(GABC...OLD), scvAddress(GABC...NEW), scvU64(1700003600)]
+```
+
 ```json
 {
   "topics": ["gov", "accept"],
@@ -281,7 +407,7 @@ Emitted when the pending admin calls `accept_admin` and the transfer completes
 
 ### `admin_transferred` (direct)
 
-Emitted on an immediate (single-step) admin transfer.
+Emitted on an immediate (single-step) admin transfer (`transfer_admin`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -292,6 +418,11 @@ Emitted on an immediate (single-step) admin transfer.
 |-------|------------|------|-------------|
 | old_admin | 0 | Address | Previous admin |
 | new_admin | 1 | Address | New admin |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("admin")]
+data:   [scvAddress(GABC...OLD), scvAddress(GABC...NEW)]
+```
 
 ```json
 {
@@ -316,6 +447,11 @@ Emitted when the admin pauses the contract (`pause`). The payload is the
 |-------|------------|------|-------------|
 | admin | 0 | Address | Admin that paused the contract |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("paused")]
+data:   [scvAddress(GABC...ADMIN)]
+```
+
 ```json
 {
   "topics": ["gov", "paused"],
@@ -339,6 +475,11 @@ Emitted when the admin resumes the contract (`unpause`). The payload is the
 |-------|------------|------|-------------|
 | admin | 0 | Address | Admin that unpaused the contract |
 
+```text
+topics: [scvSymbol("gov"), scvSymbol("unpause")]
+data:   [scvAddress(GABC...ADMIN)]
+```
+
 ```json
 {
   "topics": ["gov", "unpause"],
@@ -350,7 +491,7 @@ Emitted when the admin resumes the contract (`unpause`). The payload is the
 
 ### `proposal_cooldown_updated`
 
-Emitted when the admin changes the proposal cooldown period.
+Emitted when the admin changes the proposal cooldown period (`set_proposal_cooldown`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -362,6 +503,11 @@ Emitted when the admin changes the proposal cooldown period.
 | admin | 0 | Address | Admin that updated the cooldown |
 | old_value | 1 | u64 | Previous cooldown (in ledgers) |
 | new_value | 2 | u64 | Updated cooldown (in ledgers) |
+
+```text
+topics: [scvSymbol("gov"), scvSymbol("cooldown")]
+data:   [scvAddress(GABC...ADMIN), scvU64(100), scvU64(250)]
+```
 
 ```json
 {
@@ -392,6 +538,12 @@ Emitted on every `disburse` call, recording the funds sent to a recipient.
 | asset | 2 | Enum | Asset disbursed (e.g. `"Native"` \| `"Token"`) |
 | proposal_id | 3 | u64 | Proposal that authorized the disbursement |
 
+```text
+topics: [scvSymbol("treasury"), scvSymbol("disbursed")]
+data:   [scvAddress(GABC...RECIPIENT), scvI128(0, 500000),
+         scvVec([scvSymbol("Native")]), scvU64(7)]
+```
+
 ```json
 {
   "topics": ["treasury", "disbursed"],
@@ -407,7 +559,7 @@ Contract tag: **`token`**
 
 ### `initialized`
 
-Emitted once when the token contract is deployed and configured.
+Emitted once when the token contract is deployed and configured (`initialize`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -418,6 +570,11 @@ Emitted once when the token contract is deployed and configured.
 |-------|------------|------|-------------|
 | admin | 0 | Address | Admin / initial supply recipient |
 | supply | 1 | i128 | Total tokens minted at init |
+
+```text
+topics: [scvSymbol("token"), scvSymbol("init")]
+data:   [scvAddress(GABC...ADMIN), scvI128(0, 1000000000)]
+```
 
 ```json
 {
@@ -442,6 +599,11 @@ Emitted on every token transfer (including `transfer_from`).
 | from | 0 | Address | Sender |
 | to | 1 | Address | Recipient |
 | amount | 2 | i128 | Token amount transferred |
+
+```text
+topics: [scvSymbol("token"), scvSymbol("xfer")]
+data:   [scvAddress(GABC...FROM), scvAddress(GABC...TO), scvI128(0, 500000)]
+```
 
 ```json
 {
@@ -473,11 +635,23 @@ supplied, it is encoded as `ScVal::Void` (JSON `null`), meaning the allowance
 does not expire. Once `env.ledger().sequence()` reaches `expiry_ledger`, the
 allowance is treated as zero by `transfer_from`.
 
+```text
+topics: [scvSymbol("token"), scvSymbol("approve")]
+data:   [scvAddress(GABC...OWNER), scvAddress(GABC...SPENDER),
+         scvI128(0, 100000), scvU32(1234567)]
+```
+
 ```json
 {
   "topics": ["token", "approve"],
   "data": ["GABC...OWNER", "GABC...SPENDER", 100000, 1234567]
 }
+```
+
+```text
+topics: [scvSymbol("token"), scvSymbol("approve")]
+data:   [scvAddress(GABC...OWNER), scvAddress(GABC...SPENDER),
+         scvI128(0, 100000), scvVoid()]
 ```
 
 ```json
@@ -491,7 +665,7 @@ allowance is treated as zero by `transfer_from`.
 
 ### `minted`
 
-Emitted when the admin mints new tokens.
+Emitted when the admin mints new tokens (`mint`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -504,6 +678,11 @@ Emitted when the admin mints new tokens.
 | to | 1 | Address | Recipient of minted tokens |
 | amount | 2 | i128 | Amount minted |
 
+```text
+topics: [scvSymbol("token"), scvSymbol("mint")]
+data:   [scvAddress(GABC...ADMIN), scvAddress(GABC...RECIPIENT), scvI128(0, 250000)]
+```
+
 ```json
 {
   "topics": ["token", "mint"],
@@ -515,7 +694,7 @@ Emitted when the admin mints new tokens.
 
 ### `burned`
 
-Emitted when tokens are burned (by admin or by owner via `burn_self`).
+Emitted when tokens are burned (by admin via `burn` or by owner via `burn_self`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -528,6 +707,11 @@ Emitted when tokens are burned (by admin or by owner via `burn_self`).
 | from | 1 | Address | Account tokens are burned from |
 | amount | 2 | i128 | Amount burned |
 
+```text
+topics: [scvSymbol("token"), scvSymbol("burn")]
+data:   [scvAddress(GABC...ADMIN), scvAddress(GABC...FROM), scvI128(0, 100000)]
+```
+
 ```json
 {
   "topics": ["token", "burn"],
@@ -539,7 +723,7 @@ Emitted when tokens are burned (by admin or by owner via `burn_self`).
 
 ### `admin_transferred`
 
-Emitted when the token admin is changed.
+Emitted when the token admin is changed (`transfer_admin`).
 
 | Field | Topic index | Type | Description |
 |-------|-------------|------|-------------|
@@ -550,6 +734,11 @@ Emitted when the token admin is changed.
 |-------|------------|------|-------------|
 | old_admin | 0 | Address | Previous admin |
 | new_admin | 1 | Address | New admin |
+
+```text
+topics: [scvSymbol("token"), scvSymbol("admin")]
+data:   [scvAddress(GABC...OLD), scvAddress(GABC...NEW)]
+```
 
 ```json
 {
@@ -570,12 +759,13 @@ Emitted when the token admin is changed.
 | gov | proposal_finalized | `gov`, `final` | proposal_id, state |
 | gov | proposal_executed | `gov`, `exec` | proposal_id, admin |
 | gov | proposal_cancelled | `gov`, `cancel` | proposal_id, admin, voter_count, reason (Option\<String\>) |
+| gov | proposal_extended | `gov`, `extend` | proposal_id, old_end_time, new_end_time |
 | gov | quorum_updated | `gov`, `quorum` | proposal_id, old_quorum, new_quorum |
 | gov | restrict_admin_vote_updated | `gov`, `restrict` | admin, old_value, new_value |
+| gov | voting_token_updated | `gov`, `token` | old_token, new_token, admin |
 | gov | admin_transfer_proposed | `gov`, `propose` | current_admin, pending_admin, timestamp |
 | gov | admin_transfer_accepted | `gov`, `accept` | previous_admin, new_admin, timestamp |
 | gov | admin_transferred | `gov`, `admin` | old_admin, new_admin |
-| gov | voting_token_updated | `gov`, `token` | old_token, new_token, admin |
 | gov | paused | `gov`, `paused` | admin |
 | gov | unpaused | `gov`, `unpause` | admin |
 | gov | proposal_cooldown_updated | `gov`, `cooldown` | admin, old_value, new_value |
