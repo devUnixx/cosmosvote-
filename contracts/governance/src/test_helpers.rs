@@ -71,3 +71,13 @@ pub fn create_proposal(t: &TestEnv, proposer: &Address) -> u64 {
 pub fn advance_past_end(env: &Env, end_time: u64) {
     env.ledger().with_mut(|l| l.timestamp = end_time + 1);
 }
+
+/// Advance the ledger timestamp by `seconds` seconds.
+pub fn advance_time(env: &Env, seconds: u64) {
+    env.ledger().with_mut(|l| l.timestamp += seconds);
+}
+
+/// Configure the governance contract's `proposal_cooldown` (in seconds).
+pub fn set_proposal_cooldown(t: &TestEnv, cooldown_seconds: u32) {
+    t.governance.set_proposal_cooldown(&t.admin, &cooldown_seconds);
+}

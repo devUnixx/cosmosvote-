@@ -312,12 +312,19 @@ impl GovernanceContract {
             }
         }
 
-        // Cooldown check
+        // Cooldown check.
+        //
+        // The cooldown is enforced purely against on-chain state: the last
+        // proposal timestamp is persisted in contract storage keyed by the
+        // proposer address, and "now" is read from the ledger timestamp. No
+        // caller-supplied or browser-side state is consulted, so the cooldown
+        // spans wallet disconnect/reconnect sessions as long as the same
+        // address is used. `saturating_add` avoids overflow for large cooldowns.
         let cooldown = GovernanceStorage::proposal_cooldown(&env);
         if cooldown > 0 {
             let now = env.ledger().timestamp();
             if let Some(last) = GovernanceStorage::last_proposal_time(&env, &proposer) {
-                if now < last + cooldown {
+                if now < last.saturating_add(cooldown) {
                     return Err(ContractError::ProposalCooldown);
                 }
             }

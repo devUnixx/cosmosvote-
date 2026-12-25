@@ -25,6 +25,23 @@ The following components have snapshot test coverage:
 | `DelegationPanel` | `__snapshots__/DelegationPanel.snap.test.tsx` | ✅ Complete |
 | `UserDashboard` | `__snapshots__/UserDashboard.snap.test.tsx` | ✅ Complete |
 | `CreateProposalForm` | `__snapshots__/CreateProposalForm.snap.test.tsx` | ✅ Complete |
+| `FaucetPage` | `FaucetPage.test.tsx` | ✅ Complete |
+
+### Error Message Snapshots
+
+User-facing error messages are pinned by snapshot tests so that any change to the exact
+message text is caught. Error-message snapshots are added to the existing component test
+files (not separate files) and cover every error rendering path:
+
+| Component | Error paths covered |
+|-----------|---------------------|
+| `ProposalDetail` | Vote submission errors (insufficient funds, rejected/denied signature, RPC failure), proposal load failure |
+| `CreateProposalForm` | Required-field validation, title/description length validation, deposit validation, submission RPC failure |
+| `DelegationPanel` | Delegation/undelegation RPC failures, invalid amount validation, wallet not connected |
+| `FaucetPage` | Faucet request RPC failure, rate-limit/cooldown errors, invalid address validation |
+
+When an error-message snapshot fails, the diff shows both the previously stored message text
+and the newly rendered message text, so reviewers can confirm the wording change was intentional.
 
 ## Running Snapshot Tests
 
@@ -46,6 +63,11 @@ npm run test -- -u
 npm run test -- --update
 \`\`\`
 
+> **Update snapshots deliberately, never blindly.** Do not run `-u` as a reflex to make a
+> failing test pass. First run the tests without `-u`, read the failure diff — it contains both
+> the old and the new message text — and confirm the change is intentional. Only then update the
+> snapshots and commit the `.snap` changes alongside the code change that caused them.
+
 ### Run specific component snapshot tests
 \`\`\`bash
 npm run test -- Header.snap.test.tsx
@@ -64,6 +86,9 @@ npm run test -- UserDashboard.snap.test.tsx
 - Unexpected snapshot failures may indicate bugs
 - Always review the diff before updating
 - Consider if the change was intentional
+- **Error-message snapshots especially**: a failing error snapshot means user-facing wording
+  changed. Inspect the diff (old vs. new message text) and confirm the new wording is correct
+  before updating — never run `-u` without reading the diff first.
 
 ## Snapshot Best Practices
 
@@ -156,6 +181,7 @@ See `.github/workflows/ci.yml` for the CI configuration.
 ## Related
 
 - Issue #104: Add snapshot tests for all frontend components
+- Issue #550: Add snapshot tests for all error messages shown to users
 - `docs/frontend-testing.md` - General frontend testing guidelines
 - [Vitest Snapshot Testing](https://vitest.dev/guide/snapshot.html) - Official docs
 - `.github/workflows/ci.yml` - CI configuration

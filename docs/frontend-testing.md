@@ -308,3 +308,130 @@ frontend-test:
 - New components must include at least one test file before merging.
 - PRs that remove tests or lower coverage without justification will be blocked.
 - There is no hard coverage percentage gate yet — aim for covering all meaningful user interactions and error states.
+
+---
+
+## Cross-Browser Compatibility Testing
+
+Vitest runs in jsdom, which only emulates a single Chromium-like environment. Safari and Firefox differ in Web Crypto, `localStorage`, and CSS behaviour, so silent failures can slip past unit tests. Playwright E2E tests cover the real browser engines.
+
+### Running Playwright Locally
+
+Playwright is a dev dependency in `frontend/`:
+
+```bash
+cd frontend
+npm install --save-dev @playwright/test
+npx playwright install chromium firefox webkit
+```
+
+Add the E2E scripts to `frontend/package.json`:
+
+```json
+{
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:chromium": "playwright test --project=chromium",
+    "test:e2e:firefox": "playwright test --project=firefox",
+    "test:e2e:webkit": "playwright test --project=webkit"
+  }
+}
+```
+
+`frontend/playwright.config.ts` defines one project per engine:
+
+```ts
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './e2e',
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    { name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+    { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+  ],
+  webServer: {
+    command: 'npm run dev',
+    url: 'http://localhost:5173',
+    reuseExistingServer: !process.env.CI,
+  },
+});
+```
+
+Run a single engine while debugging, then all three before opening a PR:
+
+```bash
+npm run test:e2e:webkit   # Safari engine — catches the most incompatibilities
+npm run test:e2e          # Chromium + Firefox + WebKit
+```
+
+### CI Matrix
+
+The frontend E2E job runs all three browsers in a matrix so a failure on one engine is reported independently:
+
+```yaml
+frontend-e2e:
+  name: Frontend E2E (${{ matrix.browser }})
+  runs-on: ubuntu-latest
+  strategy:
+    fail-fast: false
+    matrix:
+      browser: [chromium, firefox, webkit]
+  steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+    - run: npm ci
+      working-directory: frontend
+    - run: npx playwright install --with-deps ${{ matrix.browser }}
+      working-directory: frontend
+    - run: npx playwright test --project=${{ matrix.browser }}
+      working-directory: frontend
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: playwright-report-${{ matrix.browser }}
+        path: frontend/playwright-report/
+```
+
+### Known Safari (WebKit) Incompatibilities
+
+| Area | Behaviour in Safari / WebKit | Mitigation |
+|------|------------------------------|------------|
+| Web Crypto | `crypto.subtle` is only available in secure contexts (`https://` or `localhost`). `crypto.randomUUID()` requires Safari 15.4+. | Serve the app over `localhost`/HTTPS in E2E; guard `randomUUID` with a fallback. |
+| `localStorage` | Throws `SecurityError` in private browsing and when third-party storage is blocked; `storage` events are not fired across tabs in some versions. | Wrap access in `try/catch` and fall back to in-memory storage. |
+| CSS | `backdrop-filter` needs `-webkit-` prefix; `:has()` requires Safari 15.4+; `gap` in flexbox requires Safari 14.1+; `100dvh` requires Safari 15.4+. | Use prefixed properties and feature queries (`@supports`). |
+| BigInt / numeric literals | Older Safari (< 14) lacks BigInt; CosmosVote targets Safari 15+. | Keep the documented browser support baseline. |
+| Clipboard API | `navigator.clipboard.writeText` requires a user gesture and secure context. | Trigger only from click handlers; fall back to `document.execCommand('copy')`. |
+
+### Documenting Browser-Specific Workarounds
+
+Any code that exists solely to work around a browser difference **must** carry a comment naming the browser and the tracking issue, so the workaround can be removed once the browser catches up:
+
+```ts
+// Safari (WebKit): crypto.randomUUID() is unavailable before Safari 15.4.
+// Fallback for older WebKit — see issue #554.
+const id = typeof crypto.randomUUID === 'function'
+  ? crypto.randomUUID()
+  : fallbackUuid();
+
+// Safari (WebKit): localStorage throws SecurityError in private browsing.
+// See issue #554.
+function safeGetItem(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return memoryStore.get(key) ?? null;
+  }
+}
+```
+
+Convention:
+
+- Format: `// <Browser> (<Engine>): <reason>. See issue #<number>.`
+- Keep workarounds minimal and isolated in a helper where possible.
+- Add a Playwright test that exercises the workaround path on the affected engine.
+- When the browser baseline is raised and the workaround is no longer needed, remove both the code and the comment in the same PR.

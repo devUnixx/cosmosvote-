@@ -43,4 +43,88 @@ describe('ProposalDetail', () => {
     const voteGroup = document.querySelector('div[aria-label="Vote controls"]');
     expect(voteGroup).not.toBeNull();
   });
+
+  it('snapshots the error message when a vote fails', async () => {
+    const onClose = vi.fn();
+    const onVote = vi.fn().mockRejectedValue(new Error('Vote transaction failed'));
+
+    render(
+      <ProposalDetail
+        proposal={proposal}
+        decimals={7}
+        walletAddress="GABC1234567890ABCDEF1234567890ABCDEF"
+        onClose={onClose}
+        onVote={onVote}
+      />
+    );
+
+    const voteButton = document.querySelector('button[aria-label="Vote yes"]') as HTMLButtonElement | null;
+    if (voteButton) {
+      voteButton.click();
+    }
+
+    const errorElement = document.querySelector('[role="alert"]');
+    expect(errorElement).not.toBeNull();
+    expect(errorElement).toMatchSnapshot();
+  });
+
+  it('snapshots the error message when cancelling a vote fails', async () => {
+    const onClose = vi.fn();
+    const onCancelVote = vi.fn().mockRejectedValue(new Error('Cancel vote transaction failed'));
+
+    render(
+      <ProposalDetail
+        proposal={proposal}
+        decimals={7}
+        walletAddress="GABC1234567890ABCDEF1234567890ABCDEF"
+        onClose={onClose}
+        onCancelVote={onCancelVote}
+      />
+    );
+
+    const cancelButton = document.querySelector('button[aria-label="Cancel vote"]') as HTMLButtonElement | null;
+    if (cancelButton) {
+      cancelButton.click();
+    }
+
+    const errorElement = document.querySelector('[role="alert"]');
+    expect(errorElement).not.toBeNull();
+    expect(errorElement).toMatchSnapshot();
+  });
+
+  it('snapshots the error message when fetching the tally fails', async () => {
+    const onClose = vi.fn();
+    const onFetchTally = vi.fn().mockRejectedValue(new Error('RPC tally fetch failed'));
+
+    render(
+      <ProposalDetail
+        proposal={proposal}
+        decimals={7}
+        walletAddress={null}
+        onClose={onClose}
+        onFetchTally={onFetchTally}
+      />
+    );
+
+    const errorElement = document.querySelector('[role="alert"]');
+    expect(errorElement).not.toBeNull();
+    expect(errorElement).toMatchSnapshot();
+  });
+
+  it('snapshots the error message when the wallet is not connected', () => {
+    const onClose = vi.fn();
+
+    render(
+      <ProposalDetail
+        proposal={proposal}
+        decimals={7}
+        walletAddress={null}
+        onClose={onClose}
+      />
+    );
+
+    const errorElement = document.querySelector('[role="alert"]');
+    expect(errorElement).not.toBeNull();
+    expect(errorElement).toMatchSnapshot();
+  });
 });

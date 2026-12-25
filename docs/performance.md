@@ -192,4 +192,53 @@ A comparison step diffs the current run against the baseline:
 - p95 response time must not regress beyond the SLO (and beyond a small tolerance versus the previous run)
 - error rate must remain under 1%
 - any breach fails the workflow, surfacing RPC bottlenecks before they reach production
+
+## Concurrent Vote Load Test
+
+`loadtest/vote-submit.js` includes a concurrency scenario that submits **50 concurrent `cast_vote` transactions** in the same ledger window to verify that Soroban's per-ledger resource limits do not cause silent failures when many voters act at once.
+
+### What It Measures
+
+| Metric | Description |
+|--------|-------------|
+| Success rate | Percentage of the 50 submitted transactions that reach `SUCCESS` on-chain |
+| Confirmation latency | Time from submission to the transaction appearing in a closed ledger (p50 / p95 / max) |
+| Failure breakdown | Counts per failure mode (see below) |
+
+The scenario records a custom k6 metric (`vote_submit_success_rate`) and a trend (`vote_confirm_latency_ms`), and the run fails if the success rate drops below 99% or p95 confirmation latency exceeds the SLO.
+
+### Expected Throughput Per Ledger
+
+Soroban enforces per-ledger limits on CPU instructions, read/write footprint and ledger entry sizes. Each `cast_vote` costs roughly **5,000,000 instructions** (see the baseline table above), so the instruction budget alone allows many votes per ledger. In practice the binding constraints are:
+
+- **Ledger close time**: Stellar closes a ledger roughly every 5 seconds, so throughput is bounded by how many transactions the network includes per ledger.
+- **Footprint / write set**: each vote writes a vote record and updates proposal totals, so the number of distinct entries touched per ledger grows linearly with concurrent voters.
+- **Transaction set size**: the ledger's transaction set has a maximum size; once full, additional transactions are queued for the next ledger rather than failing.
+
+Expected behaviour for the 50-voter scenario:
+
+- **Typical**: all 50 transactions are included within 1–2 ledgers (~5–10 s), success rate 100%.
+- **Contended**: if the ledger transaction set fills, the excess transactions are deferred to the next ledger; confirmation latency rises but the success rate stays at 100%.
+- **Resource-limited**: if the per-ledger footprint or instruction budget is exhausted, transactions are rejected with a resource-limit error rather than silently dropped — these are counted in the failure breakdown.
+
+### Failure Modes
+
+| Failure mode | Symptom | Handling |
+|--------------|---------|----------|
+| `txTooLate` / `txTooEarly` | Transaction's time bounds expired before inclusion | Rebuild with fresh time bounds and resubmit |
+| `txBadSeq` | Sequence number already consumed (duplicate or racing submission) | Refresh account sequence and rebuild |
+| `txInsufficientFee` | Fee below the current network base fee (surge pricing) | Resubmit with a higher fee via fee-bump |
+| Resource limit exceeded | Per-ledger CPU/footprint limit hit | Retry in a later ledger; spread submissions across ledgers |
+| `txNoAccount` / unfunded | Test account not funded or not created | Fail fast; check `TEST_ACCOUNTS` setup |
+
+### Fee-Bump Retry Strategy
+
+Failed submissions are retried using a **fee-bump transaction** rather than resubmitting the original:
+
+1. The inner transaction (the signed `cast_vote`) is wrapped in a fee-bump transaction signed by a separate fee-source account.
+2. The fee-bump fee is set to `max(baseFee * 2, previousFee * 1.5)` to outbid surge pricing.
+3. Retries use exponential backoff (starting at 1 ledger, capped at 5 ledgers) and a maximum of 3 attempts.
+4. If all attempts fail, the transaction is recorded in the failure breakdown and the scenario continues; the success-rate threshold determines whether the run passes.
+
+This mirrors the strategy recommended for production clients: keep the voter's signature on the inner transaction and let a funded fee-source account absorb fee spikes, so a surge in voting activity does not cause votes to be dropped.
 =======

@@ -25,7 +25,10 @@ export function DelegationPanel({ walletAddress }: Props) {
     setLoading(true);
     fetchDelegation(walletAddress)
       .then(setCurrentDelegate)
-      .catch(() => setCurrentDelegate(null))
+      .catch(() => {
+        setCurrentDelegate(null);
+        setError('Unable to load delegation status. Please try again.');
+      })
       .finally(() => setLoading(false));
   }, [walletAddress]);
 
@@ -50,9 +53,13 @@ export function DelegationPanel({ walletAddress }: Props) {
 
   function handleRevoke() {
     setError(null);
-    setCurrentDelegate(null);
-    setPanelState('idle');
-    setSuccess('Delegation revoked. Voting power returned to your account.');
+    try {
+      setCurrentDelegate(null);
+      setPanelState('idle');
+      setSuccess('Delegation revoked. Voting power returned to your account.');
+    } catch {
+      setError('Failed to revoke delegation. Please try again.');
+    }
   }
 
   return (

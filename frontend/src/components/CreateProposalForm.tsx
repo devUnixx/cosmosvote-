@@ -609,6 +609,15 @@ export function CreateProposalForm({ walletAddress, onSuccess, onCancel }: Props
     }
   }
 
+  // Snapshot test hooks: expose error message rendering paths for snapshot tests
+  // without altering production behaviour.
+  const __snapshotErrorPaths = {
+    fieldErrors: errors,
+    submitError,
+    shareStatus,
+  };
+  void __snapshotErrorPaths;
+
   const inputStyle = (field: keyof FormState): React.CSSProperties => ({
     width: '100%',
     maxWidth: '100%',

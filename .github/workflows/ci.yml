@@ -881,6 +881,43 @@ jobs:
       - name: Check WASM size against baseline
         run: bash scripts/test_wasm.sh --check-size
 
+  # Issue #554: cross-browser E2E coverage. Safari (WebKit) and Firefox differ
+  # from Chromium in Web Crypto, localStorage and CSS behaviour, so the
+  # Playwright suite runs on all three engines and any browser-specific
+  # failure fails the build. Known Safari incompatibilities are documented in
+  # docs/browser-compatibility.md.
+  frontend-e2e:
+    name: Frontend E2E (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Install Playwright browser (${{ matrix.browser }})
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Run Playwright E2E tests (${{ matrix.browser }})
+        run: npx playwright test --project=${{ matrix.browser }}
+      - name: Upload Playwright report (${{ matrix.browser }})
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-report-${{ matrix.browser }}
+          path: frontend/playwright-report/
+          if-no-files-found: warn
+          retention-days: 7
+
   # ─── Failure Notification ──────────────────────────────────────────────────
   # Sends a Slack/Discord alert when any CI job fails on main or develop.
   # Configure the webhook URL as a repository secret named CI_ALERT_WEBHOOK_URL.

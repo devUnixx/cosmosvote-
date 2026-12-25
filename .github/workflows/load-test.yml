@@ -34,6 +34,17 @@ env:
   # Regression tolerance vs baseline (percentage, e.g. 20 = allow 20% worse)
   REGRESSION_TOLERANCE_PCT: '20'
   BASELINE_FILE: tests/baselines/load_test.json
+  # Issue #551: simultaneous vote submission load test
+  VOTE_CONCURRENCY: '50'
+  VOTE_SUCCESS_RATE_MIN: '0.95'
+  VOTE_CONFIRM_P95_MS: '10000'
+  # Fee-bump strategy for failed vote submissions: when a vote tx fails
+  # (e.g. per-ledger resource limit hit, tx_bad_seq, or fee too low), the
+  # script retries it wrapped in a fee-bump transaction signed by the
+  # fee-bump sponsor key (TESTNET_FEE_BUMP_KEY). Retries are capped by
+  # VOTE_FEE_BUMP_MAX_RETRIES and spaced by VOTE_FEE_BUMP_BACKOFF_MS.
+  VOTE_FEE_BUMP_MAX_RETRIES: '3'
+  VOTE_FEE_BUMP_BACKOFF_MS: '1000'
 
 jobs:
   load-test:
@@ -98,17 +109,115 @@ jobs:
           BASE_URL: ${{ steps.target.outputs.base_url }}
           TESTNET_API_TOKEN: ${{ secrets.TESTNET_API_TOKEN }}
           TESTNET_VOTER_KEY: ${{ secrets.TESTNET_VOTER_KEY }}
+          TESTNET_VOTER_KEYS: ${{ secrets.TESTNET_VOTER_KEYS }}
+          TESTNET_FEE_BUMP_KEY: ${{ secrets.TESTNET_FEE_BUMP_KEY }}
+          VOTE_CONCURRENCY: ${{ env.VOTE_CONCURRENCY }}
+          VOTE_SUCCESS_RATE_MIN: ${{ env.VOTE_SUCCESS_RATE_MIN }}
+          VOTE_CONFIRM_P95_MS: ${{ env.VOTE_CONFIRM_P95_MS }}
+          VOTE_FEE_BUMP_MAX_RETRIES: ${{ env.VOTE_FEE_BUMP_MAX_RETRIES }}
+          VOTE_FEE_BUMP_BACKOFF_MS: ${{ env.VOTE_FEE_BUMP_BACKOFF_MS }}
         run: |
           set -euo pipefail
+          # Issue #551: submit VOTE_CONCURRENCY (default 50) vote transactions
+          # simultaneously in a single ledger window to exercise Soroban's
+          # per-ledger resource limits.
+          #
+          # Failure modes and handling:
+          #  - Per-ledger resource limit exceeded / tx_bad_seq / tx_insufficient_fee:
+          #    the transaction is retried as a fee-bump transaction signed by
+          #    TESTNET_FEE_BUMP_KEY (up to VOTE_FEE_BUMP_MAX_RETRIES attempts,
+          #    VOTE_FEE_BUMP_BACKOFF_MS apart) so it lands in a later ledger.
+          #  - Missing voter keys: the scenario fails fast rather than silently
+          #    reporting a 0% success rate.
+          #  - Confirmation latency is measured from submission to the ledger
+          #    close that includes the vote; the p95 must stay under
+          #    VOTE_CONFIRM_P95_MS and the success rate at or above
+          #    VOTE_SUCCESS_RATE_MIN, otherwise the job fails.
+          if [ -z "${TESTNET_VOTER_KEYS:-}" ] && [ -z "${TESTNET_VOTER_KEY:-}" ]; then
+            echo "::error::No voter keys configured. Set secrets TESTNET_VOTER_KEYS (comma-separated, one per concurrent voter) or TESTNET_VOTER_KEY."
+            exit 1
+          fi
           k6 run \
             --summary-export load-test-results/vote_submit-summary.json \
             --out json=load-test-results/vote_submit-raw.json \
             -e BASE_URL="${BASE_URL}" \
             -e API_TOKEN="${TESTNET_API_TOKEN:-}" \
             -e VOTER_KEY="${TESTNET_VOTER_KEY:-}" \
+            -e VOTER_KEYS="${TESTNET_VOTER_KEYS:-}" \
+            -e FEE_BUMP_KEY="${TESTNET_FEE_BUMP_KEY:-}" \
+            -e VOTE_CONCURRENCY="${VOTE_CONCURRENCY}" \
+            -e VOTE_SUCCESS_RATE_MIN="${VOTE_SUCCESS_RATE_MIN}" \
+            -e VOTE_CONFIRM_P95_MS="${VOTE_CONFIRM_P95_MS}" \
+            -e VOTE_FEE_BUMP_MAX_RETRIES="${VOTE_FEE_BUMP_MAX_RETRIES}" \
+            -e VOTE_FEE_BUMP_BACKOFF_MS="${VOTE_FEE_BUMP_BACKOFF_MS}" \
             -e SLO_P95_MS="${SLO_P95_MS}" \
             -e SLO_ERROR_RATE="${SLO_ERROR_RATE}" \
             tests/load/vote_submit.js
+
+      - name: Summarise concurrent vote results
+        if: always() && (github.event.inputs.scenario == '' || github.event.inputs.scenario == 'all' || github.event.inputs.scenario == 'vote_submit')
+        id: vote_summary
+        env:
+          VOTE_CONCURRENCY: ${{ env.VOTE_CONCURRENCY }}
+          VOTE_SUCCESS_RATE_MIN: ${{ env.VOTE_SUCCESS_RATE_MIN }}
+          VOTE_CONFIRM_P95_MS: ${{ env.VOTE_CONFIRM_P95_MS }}
+        run: |
+          set -euo pipefail
+          SUMMARY="load-test-results/vote_submit-summary.json"
+          OUT="load-test-results/vote_submit-concurrency-summary.json"
+          if [ ! -f "$SUMMARY" ]; then
+            echo "::warning::No vote_submit summary found; skipping concurrency summary."
+            echo "breach=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SUCCESS_RATE=$(jq -r '.metrics.vote_success_rate.values.rate // .metrics.vote_success_rate.value // empty' "$SUMMARY")
+          CONFIRM_P95=$(jq -r '.metrics.vote_confirm_latency_ms.values["p(95)"] // .metrics.vote_confirm_latency_ms.value // empty' "$SUMMARY")
+          SUBMITTED=$(jq -r '.metrics.votes_submitted.count // empty' "$SUMMARY")
+          CONFIRMED=$(jq -r '.metrics.votes_confirmed.count // empty' "$SUMMARY")
+          FEE_BUMPED=$(jq -r '.metrics.votes_fee_bumped.count // empty' "$SUMMARY")
+
+          jq -n \
+            --argjson concurrency "${VOTE_CONCURRENCY}" \
+            --argjson submitted "${SUBMITTED:-0}" \
+            --argjson confirmed "${CONFIRMED:-0}" \
+            --argjson fee_bumped "${FEE_BUMPED:-0}" \
+            --arg success_rate "${SUCCESS_RATE:-0}" \
+            --arg confirm_p95_ms "${CONFIRM_P95:-0}" \
+            --argjson success_rate_min "${VOTE_SUCCESS_RATE_MIN}" \
+            --argjson confirm_p95_max "${VOTE_CONFIRM_P95_MS}" \
+            '{
+              concurrency: $concurrency,
+              votes_submitted: $submitted,
+              votes_confirmed: $confirmed,
+              votes_fee_bumped: $fee_bumped,
+              success_rate: ($success_rate | tonumber),
+              confirmation_latency_p95_ms: ($confirm_p95_ms | tonumber),
+              thresholds: {
+                success_rate_min: $success_rate_min,
+                confirmation_latency_p95_ms_max: $confirm_p95_max
+              },
+              expected_throughput_per_ledger: "Stellar closes a ledger roughly every 5s; with 50 concurrent votes expect ~10 votes/s sustained and up to 50 votes per ledger window, bounded by Soroban per-ledger CPU/memory/read-write limits."
+            }' > "$OUT"
+
+          cat "$OUT"
+
+          BREACH=0
+          if [ -n "$SUCCESS_RATE" ]; then
+            IS_LOW=$(awk -v c="$SUCCESS_RATE" -v m="$VOTE_SUCCESS_RATE_MIN" 'BEGIN { print (c < m) ? "1" : "0" }')
+            if [ "$IS_LOW" = "1" ]; then
+              echo "::error::Vote success rate ${SUCCESS_RATE} is below minimum ${VOTE_SUCCESS_RATE_MIN}"
+              BREACH=1
+            fi
+          fi
+          if [ -n "$CONFIRM_P95" ]; then
+            IS_SLOW=$(awk -v c="$CONFIRM_P95" -v m="$VOTE_CONFIRM_P95_MS" 'BEGIN { print (c > m) ? "1" : "0" }')
+            if [ "$IS_SLOW" = "1" ]; then
+              echo "::error::Vote confirmation latency p95 ${CONFIRM_P95} ms exceeds maximum ${VOTE_CONFIRM_P95_MS} ms"
+              BREACH=1
+            fi
+          fi
+          echo "breach=${BREACH}" >> "$GITHUB_OUTPUT"
 
       - name: Generate HTML report
         if: always()
@@ -199,6 +308,7 @@ jobs:
           name: load-test-results-${{ github.run_id }}
           path: |
             load-test-results/
+            load-test-results/vote_submit-concurrency-summary.json
           retention-days: 30
           if-no-files-found: warn
 
@@ -206,4 +316,10 @@ jobs:
         if: always() && steps.compare.outputs.regression == '1'
         run: |
           echo "::error::Load test regression detected versus baseline (${BASELINE_FILE}). Failing workflow."
+          exit 1
+
+      - name: Fail on concurrent vote threshold breach
+        if: always() && steps.vote_summary.outputs.breach == '1'
+        run: |
+          echo "::error::Concurrent vote load test breached thresholds (success rate < ${VOTE_SUCCESS_RATE_MIN} or confirmation p95 > ${VOTE_CONFIRM_P95_MS} ms). See vote_submit-concurrency-summary.json."
           exit 1
